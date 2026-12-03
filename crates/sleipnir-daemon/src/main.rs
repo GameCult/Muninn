@@ -1,16 +1,14 @@
 use anyhow::{Context, Result, anyhow};
-use cultmesh_rs::{
-    CultMesh, CultMeshNodeOptions, CultMeshRudpDocumentPublishOptions, CultMeshRudpSnapshotOptions,
-};
+use cultmesh_rs::{CultMesh, CultMeshNodeOptions, CultMeshRudpSnapshotOptions};
 use cultnet_rs::{
-    CultNetMessage, CultNetRawDocumentRecord, CultNetRawPayloadEncoding, CultNetRudpSocketMode,
-    CultNetRudpSocketTransportConnection, CultNetRudpSocketTransportOptions, CultNetWireContract,
-    encode_cultnet_message_to_vec,
+    CultNetRudpSocketMode, CultNetRudpSocketTransportConnection, CultNetRudpSocketTransportOptions,
 };
-use muninn_contracts::{MUNINN_HID_CONTROLLER_STATE_SCHEMA, MuninnHidControllerStateRecord};
+use muninn_contracts::{
+    MUNINN_HID_CONTROLLER_STATE_SCHEMA, MuninnHidControllerStateRecord, MuninnRecords,
+    SLEIPNIR_INPUT_MAPPING_SCHEMA, SleipnirInputMappingRecord,
+};
 use odin_core::{
-    EVE_PROVIDER_ADVERTISEMENT_SCHEMA, EveProviderAdvertisementRecord,
-    IdunnDaemonHealthRecord, OdinDocuments, OdinEndpointQuery, SleipnirInputMappingRecord,
+    EVE_PROVIDER_ADVERTISEMENT_SCHEMA, EveProviderAdvertisementRecord, OdinEndpointQuery,
     discover_provider_endpoints,
 };
 use std::collections::HashMap;
@@ -22,14 +20,35 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const SLEIPNIR_HID_RUDP_CONNECTION_ID: u32 = 0x6d75_0005;
-const SLEIPNIR_COMMAND_ROUTE: &str = "cultmesh://odin/command/sleipnir/input_mapping";
-const SLEIPNIR_INPUT_MAPPING_SCHEMA: &str = "sleipnir.input_mapping.v1";
-const IDUNN_HEALTH_RUDP_CONNECTION_ID: u32 = 0x1d0d_0001;
-const CULTNET_RUDP_PROTOCOL_ID: &str = "cultnet.transport.rudp.v0";
 const INPUT_STALE_NEUTRAL_AFTER: Duration = Duration::from_millis(1_500);
 const INPUT_STREAM_RECONNECT_AFTER: Duration = Duration::from_secs(3);
 const DEFAULT_STICK_DEADZONE: f32 = 0.12;
 const HID_RUDP_MAX_FRAGMENT_BYTES: u32 = 1_200;
+
+/// Sleipnir's Muninn contracts plus Odin's external provider advertisement schema for discovery.
+#[derive(Clone, Copy, Debug, Default)]
+struct SleipnirDocuments;
+
+impl cultmesh_rs::CultMeshDocumentSet for SleipnirDocuments {
+    fn register_cache(&self, cache: &mut cultcache_rs::CultCache) -> Result<()> {
+        MuninnRecords.register_cache(cache)?;
+        cache.register_entry_type::<EveProviderAdvertisementRecord>()?;
+        Ok(())
+    }
+
+    fn register_documents(&self, registry: &mut cultnet_rs::CultNetDocumentRegistry) -> Result<()> {
+        MuninnRecords.register_documents(registry)?;
+        registry.register(
+            cultnet_rs::CultNetDocumentBinding::for_entry_with_schema_id::<
+                EveProviderAdvertisementRecord,
+            >(
+                "gamecult.eve.provider_advertisement".to_string(),
+                EVE_PROVIDER_ADVERTISEMENT_SCHEMA.to_string(),
+            ),
+        );
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Options {
@@ -41,18 +60,9 @@ struct Options {
     interval_ms: u64,
     odin_cultmesh_uri: Option<String>,
     rudp_bind: Option<SocketAddr>,
-    command_route: String,
-    idunn_rudp_health: Option<IdunnRudpHealthOptions>,
     once: bool,
     dry_run: bool,
     trace: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct IdunnRudpHealthOptions {
-    endpoint: SocketAddr,
-    daemon_id: String,
-    health_contract: String,
 }
 
 struct ActiveRudpStream {
@@ -70,41 +80,6 @@ struct ActiveRudpStream {
 struct HidControllerRudpSubscription {
     device_filter: Option<String>,
     stream_id: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-struct SleipnirRuntimeState {
-    provider_id: String,
-    selected_muninn_endpoint: Option<String>,
-    selected_device_filter: Option<String>,
-    presentation: String,
-    virtual_backend: String,
-    stream_state: String,
-    last_device_id: Option<String>,
-    last_device_kind: Option<String>,
-    last_sequence: Option<u64>,
-    last_frame_age_ms: Option<u128>,
-    last_input_latency: Option<SleipnirInputLatencySnapshot>,
-    ignored_stream_frames: u64,
-    available_devices: Vec<AvailableHidDevice>,
-    axis_map: HashMap<String, AxisBinding>,
-    button_map: HashMap<String, String>,
-    pending_learn: Option<LearnRequest>,
-    updated_at: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SleipnirInputLatencySnapshot {
-    device_id: String,
-    sequence: u64,
-    source_to_arrival_ms: Option<i64>,
-    arrival_to_buffer_ms: u128,
-    buffer_to_axis_ms: u128,
-    axis_to_hid_ms: u128,
-    source_to_hid_ms: Option<i64>,
-    total_observed_ms: u128,
-    axis_summary: Vec<String>,
-    emitted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -150,19 +125,6 @@ struct VirtualPadState {
     left_y: i16,
     left_trigger: u8,
     right_trigger: u8,
-}
-
-#[derive(Clone, Debug)]
-struct TimedHidRecord {
-    record: MuninnHidControllerStateRecord,
-    timing: HidRecordTiming,
-}
-
-#[derive(Clone, Debug)]
-struct HidRecordTiming {
-    frame_received_at: Instant,
-    frame_received_unix_ns: i64,
-    buffer_ready_at: Instant,
 }
 
 impl Default for VirtualPadState {
@@ -267,7 +229,7 @@ fn main() -> Result<()> {
     let options = Options::parse(env::args().skip(1))?;
     let mut node = CultMesh::create_node(
         &options.store_path,
-        OdinDocuments,
+        SleipnirDocuments,
         CultMeshNodeOptions {
             runtime_id: "sleipnir-daemon".to_string(),
             pull_on_start: true,
@@ -279,7 +241,7 @@ fn main() -> Result<()> {
             Some(
                 CultMesh::create_node(
                     discovery_store_path,
-                    OdinDocuments,
+                    SleipnirDocuments,
                     CultMeshNodeOptions {
                         runtime_id: "sleipnir-discovery".to_string(),
                         pull_on_start: true,
@@ -317,7 +279,7 @@ fn main() -> Result<()> {
     };
     if options.trace {
         if !desired_mapping.enabled {
-            eprintln!("Sleipnir input consumption is disabled; publishing control surface only");
+            eprintln!("Sleipnir input consumption is disabled; waiting for mapping activation");
         } else {
             match discovered_endpoint.as_deref() {
                 Some(endpoint) => eprintln!("Sleipnir selected Muninn HID endpoint {endpoint}"),
@@ -328,29 +290,9 @@ fn main() -> Result<()> {
     let mut rudp_stream =
         create_rudp_stream(options.rudp_bind, discovered_endpoint, options.trace)?;
     let mut last_rudp_discovery_attempt_at = Instant::now();
-    let initial_state = {
-        let discovery_ref = discovery_node.as_ref().unwrap_or(&node);
-        SleipnirRuntimeState::from_runtime(
-            &options,
-            current_device_filter.as_deref(),
-            discovery_ref,
-            rudp_stream.as_ref(),
-            None,
-            0,
-            &desired_mapping,
-            None,
-        )
-    };
-    publish_sleipnir_provider(&mut node, &options, &initial_state, true)?;
-    let mut last_idunn_health_attempt_at = Instant::now() - Duration::from_secs(60);
-    publish_idunn_health_if_configured(&options, &initial_state, &mut last_idunn_health_attempt_at);
 
     let mut last_sequence_by_device = HashMap::<String, u64>::new();
-    let mut ignored_stream_frames = 0u64;
-    let mut last_surface_publish_at = Instant::now() - Duration::from_secs(60);
     let mut last_odin_catalog_pull_at = Instant::now() - Duration::from_secs(60);
-    let mut recent_applied_record: Option<MuninnHidControllerStateRecord> = None;
-    let mut recent_input_latency: Option<SleipnirInputLatencySnapshot> = None;
     let mut output_is_neutral = true;
     let mut last_output_frame_at: Option<Instant> = None;
     let mut last_output_source_timestamp_ns: Option<i64> = None;
@@ -394,7 +336,6 @@ fn main() -> Result<()> {
                 create_rudp_stream(options.rudp_bind, rediscovered_endpoint, options.trace)?;
             last_sequence_by_device.clear();
         }
-        let mut last_applied_record: Option<MuninnHidControllerStateRecord> = None;
         if let Some(stream) = rudp_stream.as_mut() {
             if ensure_rudp_connected(stream, options.trace)? {
                 if !output_is_neutral {
@@ -431,9 +372,7 @@ fn main() -> Result<()> {
                     options.trace,
                 )?;
                 let records = receive_rudp_records(stream, options.trace)?;
-                for timed_record in records {
-                    let record = timed_record.record;
-                    let timing = timed_record.timing;
+                for record in records {
                     if record_matches_filter(&record, current_device_filter.as_deref()) {
                         stream.last_frame_at = Some(Instant::now());
                         stream.last_stale_log_at = None;
@@ -452,7 +391,6 @@ fn main() -> Result<()> {
                             .is_none_or(|last| record.source_timestamp_ns > last);
                         if has_new_sequence && has_new_source_timestamp {
                             let state = map_record_to_virtual_pad(&record, &desired_mapping);
-                            let axis_classified_at = Instant::now();
                             let output_frame_at = Instant::now();
                             if options.trace {
                                 let source_age_ms = unix_nanos_i64()
@@ -472,49 +410,27 @@ fn main() -> Result<()> {
                             }
                             match backend.update(&state) {
                                 Ok(()) => {
-                                    let hid_emitted_at = Instant::now();
-                                    recent_input_latency = Some(input_latency_snapshot(
-                                        &record,
-                                        &timing,
-                                        axis_classified_at,
-                                        hid_emitted_at,
-                                        &desired_mapping,
-                                        true,
-                                    ));
                                     output_is_neutral = state == VirtualPadState::default();
                                     last_output_frame_at = Some(output_frame_at);
                                     last_output_source_timestamp_ns =
                                         Some(record.source_timestamp_ns);
-                                    last_applied_record = Some(record);
                                 }
                                 Err(error) => {
                                     eprintln!(
                                         "Sleipnir virtual pad update failed for device={} seq={}: {error:#}",
                                         record.device_id, record.sequence
                                     );
-                                    recent_input_latency = Some(input_latency_snapshot(
-                                        &record,
-                                        &timing,
-                                        axis_classified_at,
-                                        Instant::now(),
-                                        &desired_mapping,
-                                        false,
-                                    ));
-                                    last_applied_record = Some(record);
                                 }
                             }
                         }
                     } else if options.trace {
-                        ignored_stream_frames = ignored_stream_frames.saturating_add(1);
-                        if ignored_stream_frames <= 5 || ignored_stream_frames % 120 == 0 {
-                            eprintln!(
-                                "Sleipnir ignored fast HID frame device={} kind={} stream={} filter={:?}",
-                                record.device_id,
-                                record.device_kind,
-                                record.stream_id,
-                                options.device_filter
-                            );
-                        }
+                        eprintln!(
+                            "Sleipnir ignored fast HID frame device={} kind={} stream={} filter={:?}",
+                            record.device_id,
+                            record.device_kind,
+                            record.stream_id,
+                            options.device_filter
+                        );
                     }
                 }
                 if desired_mapping.enabled
@@ -549,334 +465,16 @@ fn main() -> Result<()> {
                 drop(rudp_stream.take());
                 rudp_stream =
                     create_rudp_stream(options.rudp_bind, rediscovered_endpoint, options.trace)?;
-                let runtime_state = {
-                    let discovery_ref = discovery_node.as_ref().unwrap_or(&node);
-                    SleipnirRuntimeState::from_runtime(
-                        &options,
-                        current_device_filter.as_deref(),
-                        discovery_ref,
-                        rudp_stream.as_ref(),
-                        recent_applied_record.as_ref(),
-                        ignored_stream_frames,
-                        &desired_mapping,
-                        recent_input_latency.as_ref(),
-                    )
-                };
-                publish_sleipnir_provider(&mut node, &options, &runtime_state, true)?;
-                publish_idunn_health_if_configured(
-                    &options,
-                    &runtime_state,
-                    &mut last_idunn_health_attempt_at,
-                );
             } else if options.trace && desired_mapping.enabled {
                 eprintln!("Sleipnir still has no Odin-discovered Muninn HID endpoint");
             }
             last_rudp_discovery_attempt_at = Instant::now();
-        }
-        let surface_age = last_surface_publish_at.elapsed();
-        let has_new_applied_record = last_applied_record.is_some();
-        let missing_input_target = rudp_stream
-            .as_ref()
-            .is_none_or(|stream| stream.target.is_none());
-        if let Some(record) = last_applied_record.as_ref() {
-            recent_applied_record = Some(record.clone());
-        }
-        if (has_new_applied_record && surface_age >= Duration::from_secs(1))
-            || (missing_input_target && surface_age >= Duration::from_secs(5))
-        {
-            let runtime_state = {
-                let discovery_ref = discovery_node.as_ref().unwrap_or(&node);
-                SleipnirRuntimeState::from_runtime(
-                    &options,
-                    current_device_filter.as_deref(),
-                    discovery_ref,
-                    rudp_stream.as_ref(),
-                    recent_applied_record.as_ref(),
-                    ignored_stream_frames,
-                    &desired_mapping,
-                    recent_input_latency.as_ref(),
-                )
-            };
-            publish_sleipnir_provider(
-                &mut node,
-                &options,
-                &runtime_state,
-                has_new_applied_record,
-            )?;
-            publish_idunn_health_if_configured(
-                &options,
-                &runtime_state,
-                &mut last_idunn_health_attempt_at,
-            );
-            last_surface_publish_at = Instant::now();
         }
         if options.once {
             break;
         }
         thread::sleep(Duration::from_millis(options.interval_ms.max(1)));
     }
-    Ok(())
-}
-
-impl SleipnirRuntimeState {
-    fn from_runtime(
-        options: &Options,
-        selected_device_filter: Option<&str>,
-        discovery_node: &cultmesh_rs::CultMeshNode,
-        stream: Option<&ActiveRudpStream>,
-        last_record: Option<&MuninnHidControllerStateRecord>,
-        ignored_stream_frames: u64,
-        desired_mapping: &SleipnirDesiredMapping,
-        last_input_latency: Option<&SleipnirInputLatencySnapshot>,
-    ) -> Self {
-        let has_recent_frame = stream
-            .and_then(|stream| stream.last_frame_at)
-            .is_some_and(|last_frame| last_frame.elapsed() < Duration::from_secs(3));
-        let stream_state = match stream {
-            _ if !desired_mapping.enabled => "idle",
-            Some(_) if has_recent_frame => "connected",
-            Some(stream) if stream.transport.connected() => "connected",
-            Some(stream) if stream.target.is_some() => "connecting",
-            Some(_) => "listening",
-            None => "discovering",
-        }
-        .to_string();
-        let selected_muninn_endpoint = stream
-            .and_then(|stream| stream.target)
-            .map(|target| target.to_string());
-        let mut available_devices = discover_available_hid_devices(discovery_node);
-        if let (Some(record), Some(endpoint)) = (last_record, selected_muninn_endpoint.as_deref()) {
-            upsert_available_hid_device(
-                &mut available_devices,
-                AvailableHidDevice {
-                    device_id: record.device_id.clone(),
-                    device_kind: record.device_kind.clone(),
-                    source_path: record.source_path.clone(),
-                    stream_id: record.stream_id.clone(),
-                    host_id: record.host_id.clone(),
-                    endpoint: endpoint.to_string(),
-                },
-            );
-        }
-        Self {
-            provider_id: sleipnir_provider_id(options),
-            selected_muninn_endpoint,
-            selected_device_filter: selected_device_filter.map(ToString::to_string),
-            presentation: default_presentation(),
-            virtual_backend: if options.dry_run {
-                "logging.dry-run"
-            } else if cfg!(windows) {
-                "vigem.xbox360"
-            } else {
-                "unavailable"
-            }
-            .to_string(),
-            stream_state,
-            last_device_id: last_record.map(|record| record.device_id.clone()),
-            last_device_kind: last_record.map(|record| record.device_kind.clone()),
-            last_sequence: last_record.map(|record| record.sequence),
-            last_frame_age_ms: stream
-                .and_then(|stream| stream.last_frame_at)
-                .map(|last_frame| last_frame.elapsed().as_millis()),
-            last_input_latency: last_input_latency.cloned(),
-            ignored_stream_frames,
-            available_devices,
-            axis_map: desired_mapping.axis_map.clone(),
-            button_map: desired_mapping.button_map.clone(),
-            pending_learn: desired_mapping.pending_learn.clone(),
-            updated_at: timestamp(),
-        }
-    }
-}
-
-fn publish_sleipnir_provider(
-    node: &mut cultmesh_rs::CultMeshNode,
-    options: &Options,
-    state: &SleipnirRuntimeState,
-    publish_remote: bool,
-) -> Result<()> {
-    let mut advertisement = EveProviderAdvertisementRecord {
-        value: serde_json::json!({
-            "schema": "gamecult.eve.provider_advertisement.v1",
-            "providerId": state.provider_id,
-            "daemonId": sleipnir_daemon_id(options),
-            "title": sleipnir_provider_title(options),
-            "description": "Sleipnir mirrors Muninn-discovered input streams into a local virtual HID backend.",
-            "canonicalService": "asgard.sleipnir",
-            "locatedService": format!("asgard.{}.sleipnir", options.host_id),
-            "verseId": format!("{}.local", options.host_id),
-            "cultMeshAddress": format!("asgard.{}.sleipnir/input-mirror", options.host_id),
-            "status": state.stream_state,
-            "mode": "daemon-live",
-            "updatedAt": state.updated_at,
-            "stateStore": options.store_path.display().to_string(),
-            "surfaceId": state.provider_id,
-            "capabilities": [
-                "muninn.input.discovery",
-                "cultmesh.input.stream.consumer",
-                "virtual-hid.xinput"
-            ],
-            "endpoints": [
-                {
-                    "transport": "cultcache-store",
-                    "address": options.store_path.display().to_string()
-                }
-            ],
-            "routes": [
-                {
-                    "transport": "cultcache-store",
-                    "address": options.store_path.display().to_string()
-                }
-            ]
-        }),
-    };
-    if let Some(routes) = advertisement
-        .value
-        .get_mut("routes")
-        .and_then(|value| value.as_array_mut())
-    {
-        routes.push(serde_json::json!({
-            "transport": "cultnet.transport.rudp.v0",
-            "address": options.command_route,
-            "resolver": "odin-cultmesh",
-            "schema": SLEIPNIR_INPUT_MAPPING_SCHEMA,
-            "role": "sleipnir.input_mapping.command",
-            "channel": "schema"
-        }));
-    }
-    node.put(&state.provider_id, &advertisement)?;
-    if publish_remote && let Some(target) = resolve_odin_cultmesh_uri(options) {
-        if let Err(error) = node.publish_document_to_rudp_catalog(
-            &state.provider_id,
-            &advertisement,
-            CultMeshRudpDocumentPublishOptions {
-                target,
-                runtime_id: sleipnir_daemon_id(options),
-                source_role: Some("sleipnir.input-mirror-provider".to_string()),
-                tags: vec!["sleipnir".to_string(), "odin-verse-discovery".to_string()],
-                ..CultMeshRudpDocumentPublishOptions::default()
-            },
-        ) {
-            if options.trace {
-                eprintln!("Sleipnir could not publish provider advertisement to Odin: {error:#}");
-            }
-        }
-    }
-    Ok(())
-}
-
-fn publish_idunn_health_if_configured(
-    options: &Options,
-    state: &SleipnirRuntimeState,
-    last_attempt_at: &mut Instant,
-) {
-    let Some(idunn) = options.idunn_rudp_health.as_ref() else {
-        return;
-    };
-    if last_attempt_at.elapsed() < Duration::from_secs(5) {
-        return;
-    }
-    *last_attempt_at = Instant::now();
-    let health_state = if state.stream_state == "connected" || state.stream_state == "idle" {
-        "active"
-    } else {
-        "degraded"
-    };
-    let detail = format!(
-        "Sleipnir {}: endpoint={} device={} sequence={} age_ms={}",
-        state.stream_state,
-        state
-            .selected_muninn_endpoint
-            .as_deref()
-            .unwrap_or("discovering"),
-        state
-            .selected_device_filter
-            .as_deref()
-            .unwrap_or("unselected"),
-        state
-            .last_sequence
-            .map(|sequence| sequence.to_string())
-            .unwrap_or_else(|| "none".to_string()),
-        state
-            .last_frame_age_ms
-            .map(|age| age.to_string())
-            .unwrap_or_else(|| "none".to_string())
-    );
-    if let Err(error) = publish_idunn_rudp_health(idunn, health_state, &detail, &state.updated_at) {
-        if options.trace {
-            eprintln!(
-                "Sleipnir could not publish Idunn RUDP health for {} at {}: {error:#}",
-                idunn.daemon_id, state.updated_at
-            );
-        }
-    }
-}
-
-fn publish_idunn_rudp_health(
-    options: &IdunnRudpHealthOptions,
-    state: &str,
-    detail: &str,
-    observed_at: &str,
-) -> Result<()> {
-    let health = IdunnDaemonHealthRecord {
-        daemon_id: options.daemon_id.clone(),
-        state: state.to_string(),
-        detail: detail.to_string(),
-        observed_at: observed_at.to_string(),
-        health_contract: options.health_contract.clone(),
-        publication_source: "daemon-published".to_string(),
-        transport: CULTNET_RUDP_PROTOCOL_ID.to_string(),
-    };
-    let message = CultNetMessage::DocumentPutRaw {
-        message_id: format!(
-            "sleipnir-health:{}:{}",
-            options.daemon_id,
-            observed_at.replace(':', "-")
-        ),
-        document: CultNetRawDocumentRecord {
-            schema_id: "idunn.daemon_health".to_string(),
-            record_key: options.daemon_id.clone(),
-            stored_at: observed_at.to_string(),
-            payload_encoding: CultNetRawPayloadEncoding::Messagepack,
-            payload: rmp_serde::to_vec(&health).context("encoding Idunn daemon health")?,
-            source_runtime_id: Some("sleipnir-daemon".to_string()),
-            source_agent_id: None,
-            source_role: Some("daemon-health-publisher".to_string()),
-            tags: Some(vec![CULTNET_RUDP_PROTOCOL_ID.to_string()]),
-        },
-    };
-    let bind_address = if options.endpoint.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    };
-    let socket = UdpSocket::bind(bind_address)
-        .with_context(|| format!("binding Sleipnir Idunn RUDP sender at {bind_address}"))?;
-    socket.set_read_timeout(Some(Duration::from_millis(100)))?;
-    let mut transport =
-        CultNetRudpSocketTransportConnection::new(CultNetRudpSocketTransportOptions::client(
-            "sleipnir-daemon",
-            socket,
-            options.endpoint,
-            IDUNN_HEALTH_RUDP_CONNECTION_ID,
-        ))?;
-    transport.connect(Vec::new())?;
-    let deadline = Instant::now() + Duration::from_millis(300);
-    while !transport.connected() {
-        let _ = transport.receive_once()?;
-        transport.poll_resends()?;
-        if Instant::now() >= deadline {
-            return Err(anyhow!(
-                "timed out connecting Sleipnir RUDP sender to {}",
-                options.endpoint
-            ));
-        }
-    }
-    let payload = encode_cultnet_message_to_vec(&message, CultNetWireContract::CultNetSchemaV0)
-        .context("encoding Idunn health CultNet message")?;
-    transport
-        .send("schema", payload)
-        .with_context(|| format!("sending Sleipnir Idunn health to {}", options.endpoint))?;
     Ok(())
 }
 
@@ -994,6 +592,7 @@ fn hid_state_host_id_from_value(value: &serde_json::Value) -> Option<String> {
     string_field(payload, &["host_id", "hostId"])
 }
 
+#[cfg(test)]
 fn read_desired_mapping(
     node: &mut cultmesh_rs::CultMeshNode,
     options: &Options,
@@ -1375,198 +974,11 @@ fn effective_device_filter(
         .or_else(|| options.device_filter.clone())
 }
 
-fn discover_available_hid_devices(node: &cultmesh_rs::CultMeshNode) -> Vec<AvailableHidDevice> {
-    let mut devices = Vec::new();
-    for record in node
-        .cache()
-        .get_all::<MuninnHidControllerStateRecord>()
-        .ok()
-        .into_iter()
-        .flatten()
-    {
-        upsert_available_hid_device(
-            &mut devices,
-            available_hid_device_from_record(
-                node,
-                &record,
-                discover_muninn_hid_endpoint(
-                    node,
-                    Some(record.device_id.as_str()),
-                    Some(record.stream_id.as_str()),
-                    false,
-                ),
-            ),
-        );
-    }
-    for provider in node
-        .cache()
-        .get_all::<EveProviderAdvertisementRecord>()
-        .ok()
-        .into_iter()
-        .flatten()
-    {
-        for device in available_hid_devices_from_value(&provider.value) {
-            upsert_available_hid_device(&mut devices, device);
-        }
-    }
-    for envelope in node.cache().snapshot() {
-        if envelope.schema_id.as_deref() == Some(MUNINN_HID_CONTROLLER_STATE_SCHEMA)
-            || envelope.r#type == "muninn.hid_controller_state"
-        {
-            if let Ok(value) = rmp_serde::from_slice::<serde_json::Value>(&envelope.payload) {
-                if let Some(device) = available_hid_device_from_hid_value(node, &value) {
-                    upsert_available_hid_device(&mut devices, device);
-                }
-            }
-            continue;
-        }
-        if envelope.schema_id.as_deref() == Some(EVE_PROVIDER_ADVERTISEMENT_SCHEMA)
-            || envelope.r#type == "gamecult.eve.provider_advertisement"
-        {
-            if let Ok(value) = rmp_serde::from_slice::<serde_json::Value>(&envelope.payload) {
-                for device in available_hid_devices_from_value(&value) {
-                    upsert_available_hid_device(&mut devices, device);
-                }
-            }
-            continue;
-        }
-    }
-    devices.retain(|device| endpoint_looks_like_socket(&device.endpoint));
-    devices.sort_by(|left, right| {
-        (&left.host_id, &left.device_id, &left.endpoint).cmp(&(
-            &right.host_id,
-            &right.device_id,
-            &right.endpoint,
-        ))
-    });
-    devices
-        .dedup_by(|left, right| left.host_id == right.host_id && left.device_id == right.device_id);
-    devices
-}
-
-fn available_hid_device_from_hid_value(
-    node: &cultmesh_rs::CultMeshNode,
-    value: &serde_json::Value,
-) -> Option<AvailableHidDevice> {
-    let payload = value
-        .as_array()
-        .and_then(|items| {
-            (items.len() == 1)
-                .then(|| items.first())
-                .flatten()
-                .filter(|item| item.is_object() || item.is_array())
-        })
-        .unwrap_or(value);
-    let (stream_id, host_id, device_id, device_kind, source_path) =
-        if let Some(items) = payload.as_array() {
-            (
-                items.first()?.as_str()?.to_string(),
-                items.get(1)?.as_str()?.to_string(),
-                items.get(2)?.as_str()?.to_string(),
-                items.get(3)?.as_str()?.to_string(),
-                items
-                    .get(10)
-                    .and_then(|item| item.as_str())
-                    .unwrap_or("unknown")
-                    .to_string(),
-            )
-        } else {
-            (
-                string_field(payload, &["stream_id", "streamId"])?,
-                string_field(payload, &["host_id", "hostId"])?,
-                string_field(payload, &["device_id", "deviceId"])?,
-                string_field(payload, &["device_kind", "deviceKind"])?,
-                string_field(payload, &["source_path", "sourcePath"])
-                    .unwrap_or_else(|| "unknown".to_string()),
-            )
-        };
-    let endpoint = discover_muninn_hid_endpoint(
-        node,
-        Some(device_id.as_str()),
-        Some(stream_id.as_str()),
-        false,
-    )
-    .unwrap_or_else(|| "discovering".to_string());
-    Some(AvailableHidDevice {
-        device_id,
-        device_kind,
-        source_path,
-        stream_id,
-        host_id,
-        endpoint,
-    })
-}
-
 fn string_field(value: &serde_json::Value, names: &[&str]) -> Option<String> {
     names
         .iter()
         .find_map(|name| value.get(*name).and_then(|field| field.as_str()))
         .map(ToString::to_string)
-}
-
-fn available_hid_device_from_record(
-    node: &cultmesh_rs::CultMeshNode,
-    record: &MuninnHidControllerStateRecord,
-    endpoint: Option<String>,
-) -> AvailableHidDevice {
-    AvailableHidDevice {
-        device_id: record.device_id.clone(),
-        device_kind: record.device_kind.clone(),
-        source_path: record.source_path.clone(),
-        stream_id: record.stream_id.clone(),
-        host_id: record.host_id.clone(),
-        endpoint: endpoint.unwrap_or_else(|| {
-            discover_muninn_hid_endpoint(
-                node,
-                Some(record.device_id.as_str()),
-                Some(record.stream_id.as_str()),
-                false,
-            )
-            .unwrap_or_else(|| "discovering".to_string())
-        }),
-    }
-}
-
-fn upsert_available_hid_device(devices: &mut Vec<AvailableHidDevice>, device: AvailableHidDevice) {
-    if let Some(existing) = devices.iter_mut().find(|existing| {
-        existing.host_id == device.host_id && existing.device_id == device.device_id
-    }) {
-        if should_replace_available_hid_device(existing, &device) {
-            *existing = device;
-        }
-    } else {
-        devices.push(device);
-    }
-    devices.sort_by(|left, right| {
-        (&left.host_id, &left.device_id, &left.endpoint).cmp(&(
-            &right.host_id,
-            &right.device_id,
-            &right.endpoint,
-        ))
-    });
-}
-
-fn should_replace_available_hid_device(
-    existing: &AvailableHidDevice,
-    candidate: &AvailableHidDevice,
-) -> bool {
-    let existing_score = available_hid_device_discovery_score(existing);
-    let candidate_score = available_hid_device_discovery_score(candidate);
-    candidate_score >= existing_score
-}
-
-fn available_hid_device_discovery_score(device: &AvailableHidDevice) -> u8 {
-    let mut score = 0;
-    if device.endpoint != "discovering" {
-        score += 4;
-    }
-    if device.stream_id.contains(&device.device_id) {
-        score += 2;
-    }
-    if !device.source_path.trim().is_empty() && device.source_path != "unknown" {
-        score += 1;
-    }
-    score
 }
 
 fn available_hid_devices_from_value(value: &serde_json::Value) -> Vec<AvailableHidDevice> {
@@ -1663,30 +1075,8 @@ fn endpoint_looks_like_socket(endpoint: &str) -> bool {
             .is_ok_and(|parsed_port| parsed_port != 0)
 }
 
-fn stable_id(value: &str) -> String {
-    let normalized = value
-        .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
-        .collect::<String>()
-        .trim_matches('-')
-        .to_ascii_lowercase();
-    if normalized.is_empty() {
-        "device".to_string()
-    } else {
-        normalized
-    }
-}
-
 fn sleipnir_provider_id(options: &Options) -> String {
     format!("sleipnir.input-mirror.{}", options.host_id)
-}
-
-fn sleipnir_daemon_id(options: &Options) -> String {
-    format!("{}-sleipnir", options.host_id)
-}
-
-fn sleipnir_provider_title(options: &Options) -> String {
-    format!("Sleipnir {} Input Mirror", title_case(&options.host_id))
 }
 
 fn timestamp() -> String {
@@ -1697,6 +1087,7 @@ fn timestamp() -> String {
     }
 }
 
+#[cfg(test)]
 fn unix_millis_i64() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -1711,14 +1102,6 @@ fn unix_nanos_i64() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX))
         .unwrap_or_default()
-}
-
-fn title_case(value: &str) -> String {
-    let mut chars = value.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
-    }
 }
 
 fn create_rudp_stream(
@@ -2012,15 +1395,16 @@ fn stream_host_hint(stream_id: Option<&str>) -> Option<String> {
     (!normalized.is_empty()).then_some(normalized)
 }
 
-fn receive_rudp_records(stream: &mut ActiveRudpStream, trace: bool) -> Result<Vec<TimedHidRecord>> {
+fn receive_rudp_records(
+    stream: &mut ActiveRudpStream,
+    trace: bool,
+) -> Result<Vec<MuninnHidControllerStateRecord>> {
     let mut records = Vec::new();
     let mut empty_polls = 0usize;
     for _ in 0..64 {
         match stream.transport.receive_once() {
             Ok(Some(frame)) if frame.channel_id == "latest" || frame.channel_id == "hid" => {
                 empty_polls = 0;
-                let frame_received_at = Instant::now();
-                let frame_received_unix_ns = unix_nanos_i64();
                 if trace {
                     eprintln!(
                         "Sleipnir received fast HID frame channel={} bytes={}",
@@ -2028,15 +1412,10 @@ fn receive_rudp_records(stream: &mut ActiveRudpStream, trace: bool) -> Result<Ve
                         frame.payload.len()
                     );
                 }
-                records.push(TimedHidRecord {
-                    record: serde_json::from_slice(&frame.payload)
+                records.push(
+                    serde_json::from_slice(&frame.payload)
                         .context("decoding Sleipnir RUDP HID frame")?,
-                    timing: HidRecordTiming {
-                        frame_received_at,
-                        frame_received_unix_ns,
-                        buffer_ready_at: frame_received_at,
-                    },
-                });
+                );
             }
             Ok(Some(frame)) => {
                 empty_polls = 0;
@@ -2067,36 +1446,7 @@ fn receive_rudp_records(stream: &mut ActiveRudpStream, trace: bool) -> Result<Ve
             eprintln!("Sleipnir RUDP resend warning: {error:#}");
         }
     }
-    let buffer_ready_at = Instant::now();
-    let mut records = coalesce_latest_timed_hid_records_by_device(records);
-    for record in &mut records {
-        record.timing.buffer_ready_at = buffer_ready_at;
-    }
-    Ok(records)
-}
-
-fn coalesce_latest_timed_hid_records_by_device(
-    records: Vec<TimedHidRecord>,
-) -> Vec<TimedHidRecord> {
-    let mut latest_by_device = HashMap::<String, (usize, TimedHidRecord)>::new();
-    for (index, record) in records.into_iter().enumerate() {
-        latest_by_device
-            .entry(record.record.device_id.clone())
-            .and_modify(|(latest_index, latest_record)| {
-                if record.record.source_timestamp_ns > latest_record.record.source_timestamp_ns
-                    || (record.record.source_timestamp_ns
-                        == latest_record.record.source_timestamp_ns
-                        && record.record.sequence > latest_record.record.sequence)
-                {
-                    *latest_index = index;
-                    *latest_record = record.clone();
-                }
-            })
-            .or_insert((index, record));
-    }
-    let mut latest = latest_by_device.into_values().collect::<Vec<_>>();
-    latest.sort_by_key(|(index, _)| *index);
-    latest.into_iter().map(|(_, record)| record).collect()
+    Ok(coalesce_latest_hid_records_by_device(records))
 }
 
 fn coalesce_latest_hid_records_by_device(
@@ -2144,69 +1494,6 @@ fn record_matches_filter(
             || record.source_path.contains(filter)
             || record.device_kind == filter
     })
-}
-
-fn input_latency_snapshot(
-    record: &MuninnHidControllerStateRecord,
-    timing: &HidRecordTiming,
-    axis_classified_at: Instant,
-    hid_emitted_at: Instant,
-    mapping: &SleipnirDesiredMapping,
-    emitted: bool,
-) -> SleipnirInputLatencySnapshot {
-    let source_to_arrival_ms = (record.source_timestamp_ns > 0).then(|| {
-        timing
-            .frame_received_unix_ns
-            .saturating_sub(record.source_timestamp_ns)
-            / 1_000_000
-    });
-    let source_to_hid_ms = (record.source_timestamp_ns > 0)
-        .then(|| unix_nanos_i64().saturating_sub(record.source_timestamp_ns) / 1_000_000);
-    SleipnirInputLatencySnapshot {
-        device_id: record.device_id.clone(),
-        sequence: record.sequence,
-        source_to_arrival_ms,
-        arrival_to_buffer_ms: timing
-            .buffer_ready_at
-            .saturating_duration_since(timing.frame_received_at)
-            .as_millis(),
-        buffer_to_axis_ms: axis_classified_at
-            .saturating_duration_since(timing.buffer_ready_at)
-            .as_millis(),
-        axis_to_hid_ms: hid_emitted_at
-            .saturating_duration_since(axis_classified_at)
-            .as_millis(),
-        source_to_hid_ms,
-        total_observed_ms: hid_emitted_at
-            .saturating_duration_since(timing.frame_received_at)
-            .as_millis(),
-        axis_summary: axis_classification_summary(record, mapping),
-        emitted,
-    }
-}
-
-fn axis_classification_summary(
-    record: &MuninnHidControllerStateRecord,
-    mapping: &SleipnirDesiredMapping,
-) -> Vec<String> {
-    let mut axes = mapping
-        .axis_map
-        .iter()
-        .map(|(target, binding)| {
-            let value = record.axes.get(binding.source).copied();
-            format!(
-                "{}<-axis{}{}{}",
-                target,
-                binding.source,
-                if binding.invert { " inverted" } else { "" },
-                value
-                    .map(|value| format!(" value={:.3}", value))
-                    .unwrap_or_else(|| " missing".to_string())
-            )
-        })
-        .collect::<Vec<_>>();
-    axes.sort();
-    axes
 }
 
 fn map_record_to_virtual_pad(
@@ -2326,17 +1613,12 @@ impl Options {
             interval_ms: 8,
             odin_cultmesh_uri: Some("cultmesh://odin/rendezvous/provider-catalog".to_string()),
             rudp_bind: None,
-            command_route: SLEIPNIR_COMMAND_ROUTE.to_string(),
-            idunn_rudp_health: None,
             once: false,
             dry_run: false,
             trace: env::var("SLEIPNIR_TRACE")
                 .ok()
                 .is_some_and(|value| value != "0" && !value.eq_ignore_ascii_case("false")),
         };
-        let mut idunn_rudp_health_endpoint = None;
-        let mut idunn_daemon_id = None;
-        let mut idunn_health_contract = None;
         let mut args = args.peekable();
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -2362,41 +1644,8 @@ impl Options {
                             .context("--rudp-bind must be a socket address")?,
                     )
                 }
-                "--command-rudp-bind" => {
-                    let _ = next_value(&mut args, "--command-rudp-bind")?;
-                    return Err(anyhow!(
-                        "--command-rudp-bind has been removed; Sleipnir reads input mapping commands from Odin/CultMesh discovery"
-                    ));
-                }
-                "--command-route" => {
-                    options.command_route = next_value(&mut args, "--command-route")?
-                }
-                "--command-rudp-advertise" => {
-                    return Err(anyhow!(
-                        "--command-rudp-advertise has been removed; use --command-route with a cultmesh:// Odin command route"
-                    ));
-                }
-                "--odin-cultmesh-rudp" => {
-                    let _ = next_value(&mut args, "--odin-cultmesh-rudp")?;
-                    return Err(anyhow!(
-                        "--odin-cultmesh-rudp has been removed; use --odin-cultmesh-uri cultmesh://odin/rendezvous/provider-catalog and let CultMesh resolve Odin's transport"
-                    ));
-                }
                 "--odin-cultmesh-uri" => {
                     options.odin_cultmesh_uri = Some(next_value(&mut args, "--odin-cultmesh-uri")?)
-                }
-                "--idunn-rudp-health" => {
-                    idunn_rudp_health_endpoint = Some(
-                        next_value(&mut args, "--idunn-rudp-health")?
-                            .parse()
-                            .context("--idunn-rudp-health must be a socket address")?,
-                    )
-                }
-                "--idunn-daemon" => {
-                    idunn_daemon_id = Some(next_value(&mut args, "--idunn-daemon")?)
-                }
-                "--idunn-health-contract" => {
-                    idunn_health_contract = Some(next_value(&mut args, "--idunn-health-contract")?)
                 }
                 "--once" => options.once = true,
                 "--dry-run" => options.dry_run = true,
@@ -2408,25 +1657,6 @@ impl Options {
                 other => return Err(anyhow!("unrecognized argument {other}\n{}", usage())),
             }
         }
-        options.idunn_rudp_health = match (
-            idunn_rudp_health_endpoint,
-            idunn_daemon_id,
-            idunn_health_contract,
-        ) {
-            (None, None, None) => None,
-            (Some(endpoint), Some(daemon_id), Some(health_contract)) => {
-                Some(IdunnRudpHealthOptions {
-                    endpoint,
-                    daemon_id,
-                    health_contract,
-                })
-            }
-            _ => {
-                return Err(anyhow!(
-                    "--idunn-rudp-health, --idunn-daemon, and --idunn-health-contract must be provided together"
-                ));
-            }
-        };
         Ok(options)
     }
 }
@@ -2438,7 +1668,7 @@ fn next_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Str
 }
 
 fn usage() -> &'static str {
-    "usage: sleipnir [--store PATH] [--discovery-store PATH] [--mapping-path LEGACY_PATH] [--host HOST] [--device DEVICE_OR_KIND] [--odin-cultmesh-uri cultmesh://...] [--rudp-bind ADDR] [--command-route cultmesh://...] [--idunn-rudp-health ADDR --idunn-daemon ID --idunn-health-contract CONTRACT] [--interval-ms N] [--trace] [--dry-run] [--once]"
+    "usage: sleipnir [--store PATH] [--discovery-store PATH] [--mapping-path LEGACY_PATH] [--host HOST] [--device DEVICE_OR_KIND] [--odin-cultmesh-uri cultmesh://...] [--rudp-bind ADDR] [--interval-ms N] [--trace] [--dry-run] [--once]"
 }
 
 #[cfg(test)]
@@ -2480,7 +1710,7 @@ mod tests {
             std::env::temp_dir().join(format!("sleipnir-{name}-{}.cc", unix_millis_i64()));
         let node = CultMesh::create_node(
             &store_path,
-            OdinDocuments,
+            SleipnirDocuments,
             CultMeshNodeOptions {
                 runtime_id: format!("sleipnir-test-{name}"),
                 pull_on_start: true,
@@ -2625,31 +1855,11 @@ mod tests {
     }
 
     #[test]
-    fn runtime_state_prefers_recent_frames_over_handshake_churn() {
-        let (node, store_path) = test_node("runtime-fresh-frame");
-        let options = Options::parse(
-            ["--store", store_path.to_str().unwrap(), "--dry-run"]
-                .into_iter()
-                .map(String::from),
-        )
-        .unwrap();
-        let mut mapping = default_mapping();
-        mapping.enabled = true;
-        let stream = create_rudp_stream(None, Some("127.0.0.1:9".to_string()), false).unwrap();
-
-        let state = SleipnirRuntimeState::from_runtime(
-            &options,
-            Some("nav"),
-            &node,
-            stream.as_ref(),
-            None,
-            0,
-            &mapping,
-            None,
-        );
-
-        assert_eq!(state.stream_state, "connected");
-        let _ = fs::remove_file(store_path);
+    fn ensure_rudp_connected_does_not_mark_fresh_stream_stale() {
+        let mut stream = create_rudp_stream(None, Some("127.0.0.1:9".to_string()), false)
+            .unwrap()
+            .unwrap();
+        assert!(!ensure_rudp_connected(&mut stream, false).unwrap());
     }
 
     #[test]
@@ -2738,140 +1948,6 @@ mod tests {
             Some("198.51.100.66:17888")
         );
         let _ = fs::remove_file(store_path);
-    }
-
-    #[test]
-    fn discovers_available_hid_devices_from_typed_muninn_state_records() {
-        let (mut node, store_path) = test_node("hid-record-discovery");
-        node.put(
-            "muninn.telemetry.starfire",
-            &EveProviderAdvertisementRecord {
-                value: json!({
-                    "providerId": "muninn.telemetry.starfire",
-                    "endpoints": [{
-                        "address": "198.51.100.66:17888",
-                        "schema": "muninn.hid_controller_state.v1",
-                        "transport": "cultnet.transport.rudp.v0"
-                    }]
-                }),
-            },
-        )
-        .unwrap();
-        node.put(
-            "starfire:nav-windows-psnav-0:hid-controller-state",
-            &MuninnHidControllerStateRecord {
-                stream_id: "starfire:nav-windows-psnav-0:hid-controller-state".to_string(),
-                host_id: "starfire".to_string(),
-                device_id: "nav-windows-psnav-0".to_string(),
-                device_kind: "ps3-navigation".to_string(),
-                sequence: 1,
-                source_timestamp_ns: 0,
-                axes: vec![0.0, 0.0, 0.0],
-                buttons: Vec::new(),
-                battery01: f32::NAN,
-                observed_at: "unix:0".to_string(),
-                source_path: "windows-psmove://nav".to_string(),
-            },
-        )
-        .unwrap();
-
-        let devices = discover_available_hid_devices(&node);
-
-        assert_eq!(devices.len(), 1);
-        assert_eq!(devices[0].device_id, "nav-windows-psnav-0");
-        assert_eq!(devices[0].host_id, "starfire");
-        assert_eq!(
-            devices[0].stream_id,
-            "starfire:nav-windows-psnav-0:hid-controller-state"
-        );
-        assert_eq!(devices[0].endpoint, "198.51.100.66:17888");
-        let _ = fs::remove_file(store_path);
-    }
-
-    #[test]
-    fn normalizes_tuple_shaped_hid_state_payloads_for_discovery() {
-        let (mut node, store_path) = test_node("hid-tuple-discovery");
-        node.put(
-            "muninn.telemetry.raven",
-            &EveProviderAdvertisementRecord {
-                value: json!({
-                    "providerId": "muninn.telemetry.raven",
-                    "endpoints": [{
-                        "address": "198.51.100.84:17888",
-                        "schema": "muninn.hid_controller_state.v1",
-                        "transport": "cultnet.transport.rudp.v0"
-                    }]
-                }),
-            },
-        )
-        .unwrap();
-        let device = available_hid_device_from_hid_value(
-            &node,
-            &json!([
-                "raven:xbox-raven:hid-controller-state",
-                "raven",
-                "xbox-raven",
-                "xbox-controller",
-                42,
-                0,
-                [],
-                [],
-                null,
-                "unix:0",
-                "xinput://raven/xbox"
-            ]),
-        )
-        .unwrap();
-
-        assert_eq!(device.device_id, "xbox-raven");
-        assert_eq!(device.host_id, "raven");
-        assert_eq!(device.endpoint, "198.51.100.84:17888");
-        let _ = fs::remove_file(store_path);
-    }
-
-    #[test]
-    fn available_hid_device_upsert_deduplicates_endpoint_variants() {
-        let mut devices = Vec::new();
-        upsert_available_hid_device(
-            &mut devices,
-            AvailableHidDevice {
-                device_id: "nav-windows-psnav-0".to_string(),
-                device_kind: "ps3-navigation".to_string(),
-                source_path: "windows-psmove://nav".to_string(),
-                stream_id: "starfire:nav-windows-psnav-0:hid-controller-state".to_string(),
-                host_id: "starfire".to_string(),
-                endpoint: "discovering".to_string(),
-            },
-        );
-        upsert_available_hid_device(
-            &mut devices,
-            AvailableHidDevice {
-                device_id: "nav-windows-psnav-0".to_string(),
-                device_kind: "ps3-navigation".to_string(),
-                source_path: "windows-psmove://nav".to_string(),
-                stream_id: "starfire:nav-windows-psnav-0:hid-controller-state".to_string(),
-                host_id: "starfire".to_string(),
-                endpoint: "198.51.100.66:17888".to_string(),
-            },
-        );
-        upsert_available_hid_device(
-            &mut devices,
-            AvailableHidDevice {
-                device_id: "nav-windows-psnav-0".to_string(),
-                device_kind: "ps3-navigation".to_string(),
-                source_path: "windows-psmove://nav".to_string(),
-                stream_id: "muninn:starfire:hid-controller-state".to_string(),
-                host_id: "starfire".to_string(),
-                endpoint: "198.51.100.66:17888".to_string(),
-            },
-        );
-
-        assert_eq!(devices.len(), 1);
-        assert_eq!(devices[0].endpoint, "198.51.100.66:17888");
-        assert_eq!(
-            devices[0].stream_id,
-            "starfire:nav-windows-psnav-0:hid-controller-state"
-        );
     }
 
     #[test]
@@ -3056,19 +2132,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_removed_command_rudp_bind() {
-        let error = Options::parse(
-            ["--command-rudp-bind", "127.0.0.1:17889"]
-                .into_iter()
-                .map(String::from),
-        )
-        .unwrap_err()
-        .to_string();
-
-        assert!(error.contains("--command-rudp-bind has been removed"));
-    }
-
-    #[test]
     fn accepts_odin_cultmesh_uri() {
         let options = Options::parse(
             [
@@ -3084,19 +2147,6 @@ mod tests {
             options.odin_cultmesh_uri.as_deref(),
             Some("cultmesh://odin/rendezvous/provider-catalog")
         );
-    }
-
-    #[test]
-    fn rejects_removed_odin_cultmesh_rudp() {
-        let error = Options::parse(
-            ["--odin-cultmesh-rudp", "127.0.0.1:17871"]
-                .into_iter()
-                .map(String::from),
-        )
-        .unwrap_err()
-        .to_string();
-
-        assert!(error.contains("--odin-cultmesh-rudp has been removed"));
     }
 
     #[cfg(windows)]

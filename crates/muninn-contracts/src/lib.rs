@@ -7,9 +7,6 @@ pub use records::*;
 
 cultmesh_rs::cultmesh_documents!(MuninnRecords {
     MuninnTelemetrySurfaceRecord => MUNINN_TELEMETRY_SURFACE_SCHEMA,
-    MuninnCaptureStreamRecord => MUNINN_CAPTURE_STREAM_SCHEMA,
-    MuninnCaptureStreamCommandRecord => MUNINN_CAPTURE_STREAM_COMMAND_SCHEMA,
-    MuninnObsStreamCatalogRecord => MUNINN_OBS_STREAM_CATALOG_SCHEMA,
     MuninnMoveMarkerCandidateRecord => MUNINN_MOVE_MARKER_CANDIDATE_SCHEMA,
     MuninnMoveControllerStateRecord => MUNINN_MOVE_CONTROLLER_STATE_SCHEMA,
     MuninnHidControllerStateRecord => MUNINN_HID_CONTROLLER_STATE_SCHEMA,
@@ -19,8 +16,7 @@ cultmesh_rs::cultmesh_documents!(MuninnRecords {
     MuninnMoveTrackerHealthRecord => MUNINN_MOVE_TRACKER_HEALTH_SCHEMA,
     MuninnMoveEvidenceTransportHealthRecord => MUNINN_MOVE_EVIDENCE_TRANSPORT_HEALTH_SCHEMA,
     MuninnQuestAccessRecord => MUNINN_QUEST_ACCESS_SCHEMA,
-    MuninnCommandBoundaryCompatRecord => MUNINN_COMMAND_BOUNDARY_SCHEMA,
-    MuninnTransportProfileCompatRecord => MUNINN_TRANSPORT_PROFILE_SCHEMA,
+    SleipnirInputMappingRecord => SLEIPNIR_INPUT_MAPPING_SCHEMA,
 });
 
 #[cfg(test)]
@@ -45,9 +41,6 @@ mod tests {
         }
         vec![
             row!(MuninnTelemetrySurfaceRecord, MUNINN_TELEMETRY_SURFACE_SCHEMA),
-            row!(MuninnCaptureStreamRecord, MUNINN_CAPTURE_STREAM_SCHEMA),
-            row!(MuninnCaptureStreamCommandRecord, MUNINN_CAPTURE_STREAM_COMMAND_SCHEMA),
-            row!(MuninnObsStreamCatalogRecord, MUNINN_OBS_STREAM_CATALOG_SCHEMA),
             row!(MuninnMoveMarkerCandidateRecord, MUNINN_MOVE_MARKER_CANDIDATE_SCHEMA),
             row!(MuninnMoveControllerStateRecord, MUNINN_MOVE_CONTROLLER_STATE_SCHEMA),
             row!(MuninnHidControllerStateRecord, MUNINN_HID_CONTROLLER_STATE_SCHEMA),
@@ -60,8 +53,7 @@ mod tests {
                 MUNINN_MOVE_EVIDENCE_TRANSPORT_HEALTH_SCHEMA
             ),
             row!(MuninnQuestAccessRecord, MUNINN_QUEST_ACCESS_SCHEMA),
-            row!(MuninnCommandBoundaryCompatRecord, MUNINN_COMMAND_BOUNDARY_SCHEMA),
-            row!(MuninnTransportProfileCompatRecord, MUNINN_TRANSPORT_PROFILE_SCHEMA),
+            row!(SleipnirInputMappingRecord, SLEIPNIR_INPUT_MAPPING_SCHEMA),
         ]
     }
 
@@ -69,9 +61,6 @@ mod tests {
     fn record_names_are_the_published_schema_ids() {
         let expected = [
             ("muninn.telemetry_surface", "muninn.telemetry_surface.v1"),
-            ("muninn.capture_stream", "muninn.capture_stream.v1"),
-            ("muninn.capture_stream_command", "muninn.capture_stream_command.v1"),
-            ("muninn.obs_stream_catalog", "muninn.obs_stream_catalog.v1"),
             ("muninn.move_marker_candidate", "muninn.move_marker_candidate.v1"),
             ("muninn.move_controller_state", "muninn.move_controller_state.v1"),
             ("muninn.hid_controller_state", "muninn.hid_controller_state.v1"),
@@ -84,8 +73,7 @@ mod tests {
                 "muninn.move_evidence_transport_health.v1",
             ),
             ("muninn.quest_access", "muninn.quest_access.v1"),
-            ("muninn.command_boundary", "muninn.command_boundary.v1"),
-            ("muninn.transport_profile", "muninn.transport_profile.v1"),
+            ("sleipnir.input_mapping", "sleipnir.input_mapping.v1"),
         ];
         let actual: Vec<_> = contract()
             .into_iter()
@@ -190,75 +178,6 @@ mod tests {
                 },
                 Some(9),
                 "dc0015a773757266616365a4686f7374a46c69766591a373726391a361666691a3616374a461757468a664657461696ca174a470736964a6706c6162656ca3636d64a36d7468cd0fa1cd04b0cd1f402891a376696491a4766c616291a361696491a4616c6162",
-            ),
-            pin(
-                "MuninnCaptureStreamRecord",
-                MuninnCaptureStreamRecord {
-                    stream_id: text("stream"),
-                    host_id: text("host"),
-                    state: text("live"),
-                    video_source: text("vsrc"),
-                    audio_source: text("asrc"),
-                    transport: text("rudp"),
-                    targets: texts(&["tgt"]),
-                    command_witness: text("wit"),
-                    supervisor_pid: None,
-                    mux_pid: Some(77),
-                    restart_count: 3,
-                    detail: text("detail"),
-                    updated_at: text("t"),
-                },
-                None,
-                "9da673747265616da4686f7374a46c697665a476737263a461737263a47275647091a3746774a3776974c04d03a664657461696ca174",
-            ),
-            pin(
-                "MuninnCaptureStreamCommandRecord",
-                MuninnCaptureStreamCommandRecord {
-                    command_id: text("cmd"),
-                    host_id: text("host"),
-                    stream_id: text("stream"),
-                    state: text("live"),
-                    action: text("start"),
-                    target_host: text("tgt"),
-                    port: 4001,
-                    obs_target_host: Some(text("obs")),
-                    obs_port: 4002,
-                    media_transport: text("rudp"),
-                    media_packet_bytes: 1200,
-                    requested_by: text("who"),
-                    detail: text("detail"),
-                    updated_at: text("t"),
-                    rudp_video_bitrate_kbps: 8000,
-                    rudp_latency_budget_ms: 40,
-                    video_source_id: text("vid"),
-                    audio_source_id: text("aid"),
-                },
-                Some(14),
-                "dc0012a3636d64a4686f7374a673747265616da46c697665a57374617274a3746774cd0fa1a36f6273cd0fa2a472756470cd04b0a377686fa664657461696ca174cd1f4028a3766964a3616964",
-            ),
-            pin(
-                "MuninnObsStreamCatalogRecord",
-                MuninnObsStreamCatalogRecord {
-                    catalog_id: text("catalog"),
-                    host_id: text("host"),
-                    stream_ids: texts(&["sid"]),
-                    labels: texts(&["lab"]),
-                    urls: texts(&["url"]),
-                    states: texts(&["st"]),
-                    updated_at: text("t"),
-                    command_rudp_target: text("cmd"),
-                    media_target_host: text("mth"),
-                    media_port: 4001,
-                    media_packet_bytes: 1200,
-                    rudp_video_bitrate_kbps: 8000,
-                    rudp_latency_budget_ms: 40,
-                    video_source_ids: texts(&["vid"]),
-                    video_source_labels: texts(&["vlab"]),
-                    audio_source_ids: texts(&["aid"]),
-                    audio_source_labels: texts(&["alab"]),
-                },
-                Some(7),
-                "dc0011a7636174616c6f67a4686f737491a373696491a36c616291a375726c91a27374a174a3636d64a36d7468cd0fa1cd04b0cd1f402891a376696491a4766c616291a361696491a4616c6162",
             ),
             pin(
                 "MuninnMoveMarkerCandidateRecord",
@@ -442,20 +361,21 @@ mod tests {
                 "9fa6616363657373a4686f7374a673657269616ca4636f6e6ea770726f64756374a56d6f64656ca6646576696365a3746964a5696e707574a4706f7365a5766964656faa767472616e73706f7274a46c697665a664657461696ca174",
             ),
             pin(
-                "MuninnCommandBoundaryCompatRecord",
-                MuninnCommandBoundaryCompatRecord {
-                    value: serde_json::json!({ "daemon_id": "muninn" }),
+                "SleipnirInputMappingRecord",
+                SleipnirInputMappingRecord {
+                    provider_id: text("prov"),
+                    enabled: true,
+                    device_filter: text("dev"),
+                    stream_id: text("stream"),
+                    presentation: text("xbox360"),
+                    axis_map: serde_json::json!({ "leftX": 0 }),
+                    button_map: serde_json::json!({ "cross": "a" }),
+                    pending_learn: serde_json::json!({ "target": "b" }),
+                    updated_at: text("t"),
+                    source: text("src"),
                 },
                 None,
-                "9181a96461656d6f6e5f6964a66d756e696e6e",
-            ),
-            pin(
-                "MuninnTransportProfileCompatRecord",
-                MuninnTransportProfileCompatRecord {
-                    value: serde_json::json!({ "state": "live" }),
-                },
-                None,
-                "9181a57374617465a46c697665",
+                "9aa470726f76c3a3646576a673747265616da778626f7833363081a56c656674580081a563726f7373a16181a6746172676574a162a174a3737263",
             ),
         ]
     }

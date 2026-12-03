@@ -3,20 +3,25 @@
 Muninn is Odin's portable local telemetry Verse assembler.
 
 It runs on a device body and publishes a typed CultMesh/CultCache surface for
-what that body can sense or expose locally: screen capture, loopback audio,
-microphones, cameras, and future sensors.
+what that body exposes locally: PS Move controllers and optical marker evidence,
+HID/XInput gamepads, and Quest USB access.
+
+> The deprecated A/V streaming stack (screen capture, WASAPI loopback audio,
+> FFmpeg muxing, `muninn.capture_stream.v1`, `muninn.obs_stream_catalog.v1`,
+> `request-stream`, and `wasapi-loopback-capture.ps1`) was removed on
+> 2026-12-03 and archived at git tag `parked/muninn-media-streaming-2026-12-03`.
 
 ## Authority
 
-- Owner: Muninn owns local telemetry discovery, stream affordance publication,
-  and explicit activation of requested local streams.
-- Inputs: cheap local probes, operator or Verse activation requests, and local
-  capture tools such as FFmpeg or WASAPI helpers.
-- Outputs: `muninn.telemetry_surface.v1`, active `muninn.capture_stream.v1`,
+- Owner: Muninn owns local telemetry discovery, HID RUDP endpoint
+  serving/advertisement, Quest USB probing, and local Move evidence/light state.
+- Inputs: cheap local HID/USB/camera probes and typed Move commands (`muninn.move_light_command.v1`, `muninn.move_hue_program.v1`).
+- Outputs: `muninn.telemetry_surface.v1`, `gamecult.eve.provider_advertisement.v1`
+  (carrying HID RUDP endpoints for Sleipnir), `muninn.hid_controller_state.v1`,
   Quest access records, Move receipt records, and a CultMesh bytes stream
   carrying live Move evidence frames for Mimir.
-- Forbidden writers: daemon startup, Idunn keepalive, Mimir ingest, OBS, Odin,
-  Gjallar, and renderer bodies must not start capture by implication.
+- Forbidden writers: daemon startup, Idunn keepalive, Mimir ingest, Odin, and
+  renderer bodies must not hijack Muninn's local device state.
 
 ## Runtime
 
@@ -26,33 +31,21 @@ muninn serve --store C:\Meta\Odin\state\muninn.telemetry.cc --interval-seconds 1
 muninn --health --store C:\Meta\Odin\state\muninn.telemetry.cc
 ```
 
-`serve` is cheap and idle. It publishes affordances, consumes addressed pending
-`muninn.move_light_command.v1` records, and keeps the local Verse surface fresh
-without starting FFmpeg, screen capture, microphone capture, or loopback
-capture.
+`serve` publishes `muninn.telemetry_surface.v1` and Odin's
+`gamecult.eve.provider_advertisement.v1` lease (including
+`--hid-controller-rudp-advertise` when HID RUDP serving is enabled), consumes
+addressed pending `muninn.move_light_command.v1` records, syncs
+`muninn.move_hue_program.v1`, and keeps the local telemetry surface fresh.
 
-Muninn writes its stream affordance catalog as typed CultCache state inside:
+Muninn writes its telemetry surface and local state as typed CultCache state inside:
 
 ```text
 C:\Meta\Odin\state\muninn.telemetry.cc
 ```
 
-The record is type `muninn.obs_stream_catalog` with schema
-`muninn.obs_stream_catalog.v1` at key `obs`. Consumers discover the catalog
-through Odin/CultMesh; Muninn does not publish a parallel OBS RUDP catalog.
-
-Activation is explicit typed state:
-
-```powershell
-muninn request-stream --target-host cultmesh://odin/media/muninn-raven-av --media-transport rudp
-```
-
-`target_host` in the legacy command record field is a CultMesh URI, not a host
-or IP. The activation child resolves `muninn.media.rudp.v1` endpoints from
-Odin's provider catalog before opening the CultNet RUDP media lane. SRT, OBS
-target flags, and standalone Raven activation scripts are archived; Mimir,
-OBS, and other renderers are consumers of Odin/CultMesh discovery, not transport
-owners.
+Peers such as Sleipnir discover Muninn's HID RUDP endpoint from Odin's
+`gamecult.eve.provider_advertisement.v1` catalog rather than passing static
+port bindings out of band.
 
 ## Quest Access And Unity Return Video
 
@@ -93,8 +86,8 @@ For Starfire's local Quest-attached daemon, Idunn supervises the
 `starfire-muninn` target through:
 
 ```powershell
-E:\Projects\Odin\scripts\restart-starfire-muninn.cmd
-E:\Projects\Odin\scripts\health-starfire-muninn.cmd
+scripts/restart-starfire-muninn.ps1
+scripts/health-starfire-muninn.ps1
 ```
 
 The restart script launches Muninn hidden with `--host starfire --quest-adb`.
@@ -102,17 +95,6 @@ If the CultCache store at `C:\Meta\Odin\state\starfire.muninn.telemetry.cc`
 fails MessagePack decode on boot, the restart path archives the corrupt file,
 clears the stale `.lock`, and relaunches the daemon instead of leaving the lane
 dead.
-
-The deployed loopback helper must accept Muninn's command contract:
-
-```powershell
-wasapi-loopback-capture.ps1 -Output stdout -Device Realtek -SampleRate 48000 -Channels 2
-```
-
-`stdout` is an alias for binary standard output, and `Device` is the requested
-render-device hint. Current helper builds may ignore the hint and use the
-default render endpoint, but they must accept the argument so Muninn's generated
-mux command remains executable.
 
 ## Move Marker Candidates
 
@@ -197,9 +179,9 @@ missing or the Quest is unavailable, Muninn publishes `muninn.quest_access` as
 ## Host Deployments
 
 Raven is deployed by Idunn since 2026-09-11. `deployment/idunn/raven-muninn.toml`
-is the target declaration: the build step, the two artifacts (`muninn.exe`
-and the loopback capture script) and the launch contract. Raven's paths and
-advertised endpoints are argument bindings in the yggdrasil operator binding
+is the target declaration: the build step, the `muninn.exe` artifact, and the
+launch contract. Raven's paths and advertised endpoints are argument bindings in
+the yggdrasil operator binding
 (`gamecult-ops/idunn/yggdrasil/bindings/raven-muninn.toml.in`). The host
 actuator (`idunn-host`, from the Idunn repo) runs in Raven's user session,
 builds the exact frozen revision with Raven's own cargo, installs the sealed

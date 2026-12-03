@@ -1,53 +1,42 @@
 mod idunn_presence;
-mod media_packetizer;
-mod media_send;
 
-use crate::media_packetizer::{AudioPcmStreamSendConfig, VideoAnnexBStreamSendConfig};
-use crate::media_send::{
-    MediaSendCore, MediaSendPolicy, clamp_latency_budget_ms, media_intake_channel,
-    spawn_audio_group_reader, spawn_video_group_reader,
-};
 use anyhow::{Context, Result, anyhow};
 use cultmesh_rs::{
-    CultMesh, CultMeshNodeOptions, CultMeshRudpDocumentPublishOptions, CultMeshRudpSnapshotOptions,
+    CultMesh, CultMeshNodeOptions, CultMeshRudpDocumentPublishOptions,
     CultMeshSharedMemoryFrameRing, CultMeshStreamBodyTransport, CultMeshStreamCatalog,
     CultMeshStreamClock, CultMeshStreamDescriptor, CultMeshStreamKind,
 };
 use cultnet_rs::{
-    CultNetRudpServerHub, CultNetRudpServerHubOptions, CultNetRudpSocketTransportConnection,
-    CultNetRudpSocketTransportOptions,
-    GAMECULT_MEDIA_STREAM_ADVERTISEMENT_SCHEMA,
-    GAMECULT_MEDIA_STREAM_REQUEST_SCHEMA, GAMECULT_RUNTIME_PRESENCE_HEALTH_SCHEMA,
-    GameCultMediaStreamAdvertisementRecord, GameCultMediaStreamRequestRecord,
-    GameCultRuntimePresenceHealthRecord,
-    media_stream_request_key, validate_media_stream_request,
+    CultNetRudpSocketTransportConnection, CultNetRudpSocketTransportOptions,
+    GAMECULT_RUNTIME_PRESENCE_HEALTH_SCHEMA, GameCultRuntimePresenceHealthRecord,
 };
 use muninn_contracts::{
-    MUNINN_MOVE_HUE_PROGRAM_SCHEMA, MUNINN_OBS_STREAM_CATALOG_SCHEMA,
-    MuninnCaptureStreamCommandRecord, MuninnCaptureStreamRecord, MuninnCommandBoundaryCompatRecord,
     MuninnHidControllerStateRecord, MuninnMoveControllerStateRecord,
-    MuninnMoveEvidenceTransportHealthRecord, MuninnMoveHueProgramRecord, MuninnMoveIdentityRecord,
-    MuninnMoveLightCommandRecord, MuninnMoveMarkerCandidateRecord, MuninnObsStreamCatalogRecord,
+    MuninnMoveEvidenceTransportHealthRecord, MuninnMoveHueProgramRecord,
+    MuninnMoveIdentityRecord, MuninnMoveLightCommandRecord, MuninnMoveMarkerCandidateRecord,
     MuninnQuestAccessRecord, MuninnRecords, MuninnTelemetrySurfaceRecord,
-    MuninnTransportProfileCompatRecord,
 };
 #[cfg(feature = "psmoveapi-tracker")]
 use muninn_contracts::MuninnMoveTrackerHealthRecord;
-use odin_core::{EveProviderAdvertisementRecord, OdinDocuments};
+use odin_core::{EVE_PROVIDER_ADVERTISEMENT_SCHEMA, EveProviderAdvertisementRecord};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 #[cfg(feature = "psmoveapi-tracker")]
 use std::io::BufReader;
+#[cfg(unix)]
+use std::io::ErrorKind;
+#[cfg(any(unix, feature = "psmoveapi-tracker"))]
+use std::io::Read;
 #[cfg(any(not(windows), feature = "psmoveapi-tracker"))]
 use std::io::Write;
-use std::io::{ErrorKind, Read};
 use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
+#[cfg(any(unix, feature = "psmoveapi-tracker"))]
+use std::process::Stdio;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -68,40 +57,10 @@ use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
 use windows_sys::Win32::UI::Input::XboxController::{XINPUT_GAMEPAD, XINPUT_STATE, XInputGetState};
 
-const CULTNET_RUDP_PROTOCOL_ID: &str = "cultnet.transport.rudp.v0";
-const MUNINN_MEDIA_RUDP_CONNECTION_ID: u32 = 0x6d75_0001;
 const MUNINN_HID_CONTROLLER_RUDP_CONNECTION_ID: u32 = 0x6d75_0005;
-const MUNINN_RUDP_MEDIA_PROFILE_ID: &str = "muninn.rudp.low_latency_h264_lan.v1";
-const MUNINN_RUDP_MEDIA_VIDEO_BITRATE_KBPS: u32 = 12_000;
-const MUNINN_RUDP_MEDIA_VBV_FRAME_BUDGETS: u32 = 1;
-const MUNINN_RUDP_MEDIA_LOW_DELAY_KEY_FRAME_SCALE: u32 = 4;
-const MUNINN_RUDP_MEDIA_VIDEO_DPB_SIZE: u32 = 1;
-const MUNINN_RUDP_MEDIA_PACKET_BYTES: usize = 848;
-const MUNINN_RUDP_IPV4_UDP_PAYLOAD_BYTES: usize = 1_472;
-const MUNINN_RUDP_FIXED_HEADER_BYTES: usize = 36;
-const MUNINN_RUDP_MEDIA_MAX_FRAGMENT_BYTES: usize = MUNINN_RUDP_IPV4_UDP_PAYLOAD_BYTES
-    - MUNINN_RUDP_FIXED_HEADER_BYTES
-    - crate::media_packetizer::MUNINN_MEDIA_RUDP_CHANNEL.len();
-/// How long a reliable media packet (audio) waits for its acknowledgement
-/// before the hub resends it. 5 ms was a July LAN value for the old dialled
-/// client; a receiver that polls every 2 ms answers in 3-6 ms, so at 5 ms
-/// nearly every audio fragment was resent before its ack arrived and the
-/// producer's send loop drowned in retransmits, starving video (measured
-/// 2026-09-10: 7 frames in 9 s with audio on, 266 without). Audio expires at
-/// the latency budget anyway; 30 ms costs nothing it can feel.
-const MUNINN_RUDP_MEDIA_RESEND_DELAY_MS: u64 = 30;
-/// What a request that names no latency budget gets, and what the
-/// advertisement offers as `default_latency_budget_ms`. It is the request,
-/// not this constant, that owns the deadline once one is named.
-const MUNINN_RUDP_MEDIA_DEFAULT_LATENCY_BUDGET_MS: u64 = 250;
-const MUNINN_RUDP_MEDIA_RECEIVER_GAP_WAIT_MS: u64 = 16;
-const MUNINN_RUDP_MEDIA_SOCKET_BUFFER_BYTES: usize = 16 * 1024 * 1024;
-const MUNINN_RUDP_ACTIVE_CATALOG_REPUBLISH_MS: u64 = 2_000;
+const CULTNET_RUDP_PROTOCOL_ID: &str = "cultnet.transport.rudp.v0";
 const MUNINN_ODIN_PROVIDER_LEASE_REFRESH_SECONDS: u64 = 30;
 const PS_MOVE_LED_REPORT_LEN: usize = 49;
-const MUNINN_DISABLED_VIDEO_SOURCE_ID: &str = "video:none";
-const MUNINN_DISABLED_AUDIO_SOURCE_ID: &str = "audio:none";
-const MUNINN_DEFAULT_ACTIVATION_STORE_PATH: &str = "C:/Meta/Odin/state/muninn.activate.cc";
 const WINDOWS_XINPUT_SOURCE_PREFIX: &str = "xinput://";
 const XINPUT_GAMEPAD_DPAD_UP_MASK: u16 = 0x0001;
 const XINPUT_GAMEPAD_DPAD_DOWN_MASK: u16 = 0x0002;
@@ -121,15 +80,10 @@ const XINPUT_GAMEPAD_Y_MASK: u16 = 0x8000;
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Mode {
     Serve,
-    Activate,
     Health,
-    DryRun,
-    RequestStream,
     RequestMoveLight,
     SetMoveHueProgram,
     MoveHueProgramStatus,
-    CaptureStreamStatus,
-    ObsCatalogStatus,
     MoveLightStatus,
     MoveIdentityStatus,
     MoveSourceStatus,
@@ -143,37 +97,8 @@ enum Mode {
 struct Options {
     mode: Mode,
     store_path: PathBuf,
-    activation_store_path: Option<PathBuf>,
     surface_id: String,
-    stream_id: String,
-    stream_filter_explicit: bool,
-    stream_action: String,
     host_id: String,
-    target_host: String,
-    port: u16,
-    /// Where receivers dial for media. Muninn listens; it never dials out.
-    media_rudp_bind: SocketAddr,
-    /// `host:port` receivers are told to dial, when the bind address is not
-    /// itself reachable (`0.0.0.0`).
-    media_rudp_advertise: Option<String>,
-    media_transport: MediaTransport,
-    media_packet_bytes: usize,
-    rudp_video_bitrate_kbps: u32,
-    rudp_latency_budget_ms: u32,
-    width: u32,
-    height: u32,
-    framerate: u32,
-    ddagrab_output_index: u32,
-    capture_video: bool,
-    capture_audio: bool,
-    audio_device: String,
-    audio_source_id_override: Option<String>,
-    video_sources: Vec<CatalogSource>,
-    audio_sources: Vec<CatalogSource>,
-    audio_sample_rate: u32,
-    audio_channels: u32,
-    ffmpeg_path: String,
-    loopback_script: PathBuf,
     log_root: PathBuf,
     interval_seconds: Option<u64>,
     move_id: String,
@@ -215,14 +140,7 @@ struct Options {
     hid_controller_rudp_target: Option<SocketAddr>,
     hid_controller_rudp_bind: Option<SocketAddr>,
     hid_controller_rudp_advertise: Option<String>,
-    command_rudp_advertise: Option<String>,
     hid_controller_receipt_retention_seconds: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CatalogSource {
-    id: String,
-    label: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -231,51 +149,10 @@ struct MoveMarkerCameraSource {
     device_path: PathBuf,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AudioSourceKind {
-    Loopback,
-    Input,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct AudioSourceSpec {
-    kind: AudioSourceKind,
-    device: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum MediaTransport {
-    Rudp,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct MuninnRudpMediaProfile {
-    profile_id: &'static str,
-    video_codec: &'static str,
-    video_encoder: &'static str,
-    video_preset: &'static str,
-    video_tune: &'static str,
-    video_bitrate_kbps: u32,
-    media_packet_bytes: usize,
-    max_fragment_bytes: usize,
-    video_b_frames: u8,
-    video_rc_lookahead: u8,
-    sender_resend_delay_ms: u64,
-    receiver_gap_wait_ms: u64,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MoveStateSource {
     move_id: String,
     hidraw_path: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct MuxPlan {
-    command_line: String,
-    command_script: String,
-    command_file: PathBuf,
-    targets: Vec<String>,
 }
 
 struct ActiveMoveLightCommand {
@@ -284,13 +161,6 @@ struct ActiveMoveLightCommand {
     step_index: usize,
     repeats_done: u32,
     next_write_at: Instant,
-}
-
-struct ActiveCaptureStreamCommand {
-    command_id: String,
-    stream_id: String,
-    command: MuninnCaptureStreamCommandRecord,
-    child: Child,
 }
 
 struct ActiveMoveStateSource {
@@ -359,14 +229,10 @@ fn main() -> Result<()> {
     let options = Options::parse(env::args().skip(1))?;
     match options.mode {
         Mode::Serve => serve(options),
-        Mode::Activate => activate(options),
         Mode::Health => health_check(&options),
-        Mode::RequestStream => request_capture_stream(options),
         Mode::RequestMoveLight => request_move_light(options),
         Mode::SetMoveHueProgram => set_move_hue_program(options),
         Mode::MoveHueProgramStatus => move_hue_program_status(options),
-        Mode::CaptureStreamStatus => capture_stream_status(options),
-        Mode::ObsCatalogStatus => obs_catalog_status(options),
         Mode::MoveLightStatus => move_light_status(options),
         Mode::MoveIdentityStatus => move_identity_status(options),
         Mode::MoveSourceStatus => move_source_status(options),
@@ -374,11 +240,6 @@ fn main() -> Result<()> {
         Mode::ClaimMoveHost => claim_move_host(options),
         Mode::QuestAccessStatus => quest_access_status(options),
         Mode::MoveTrackerWorker => run_move_tracker_worker(options),
-        Mode::DryRun => {
-            let plan = build_mux_plan(&options, "dry-run".to_string());
-            println!("{}", plan.command_line);
-            Ok(())
-        }
     }
 }
 
@@ -395,9 +256,9 @@ fn serve(options: Options) -> Result<()> {
     let mut active_move_states =
         active_move_state_sources(serve_move_state_sources(&options, move_runtime_enabled));
     start_idunn_presence_worker(&options);
+    start_odin_provider_lease_worker(&options);
     let mut active_move_marker_cameras =
         active_move_marker_camera_sources(&options, Arc::clone(&move_hue_program));
-    let mut active_capture_streams = Vec::new();
     let move_evidence_rudp_sender = start_hid_controller_rudp_ingress(
         &options,
         move_evidence_stream
@@ -430,81 +291,58 @@ fn serve(options: Options) -> Result<()> {
         );
     }
     start_move_hue_program_sync_worker(&options, Arc::clone(&move_hue_program));
-    start_odin_provider_lease_worker(&options);
-    let mut answered_requests: HashMap<String, (String, String)> = HashMap::new();
 
     loop {
         let live_move_sources = serve_move_state_sources(&options, move_runtime_enabled);
         sync_active_move_state_sources(&mut active_move_states, live_move_sources.clone());
         // One failed tick is a failed tick, not the end of the daemon. Store
         // writes race other processes on Windows and Odin is sometimes away;
-        // serve is the body that must outlive both. It died on the first
-        // "failed to atomically replace" on 2026-09-11 and left its activation
-        // child streaming with nobody answering requests.
+        // serve is the body that must outlive both.
         let tick: Result<()> = (|| {
-            sync_media_stream_requests(&options, &mut answered_requests);
-            let active_stream_ids =
-                tick_capture_stream_commands(&options, &mut active_capture_streams)?;
-            answer_media_stream_requests(&options, &mut answered_requests);
-            {
-                let mut node = open_node(&options, "muninn-daemon")?;
-                reconcile_move_identity_records(
-                    &mut node,
-                    &options,
-                    &live_move_sources,
-                    &active_move_states,
-                )?;
-                register_move_light_commands(&mut node, &options, &mut active_move_lights)?;
-                update_suppressed_default_move_light_paths(
-                    &suppressed_default_move_light_paths,
-                    &active_move_lights,
-                );
-                tick_move_light_commands(
-                    &mut node,
-                    &mut active_move_lights,
-                    &mut HidMoveLightWriter,
-                )?;
-                update_suppressed_default_move_light_paths(
-                    &suppressed_default_move_light_paths,
-                    &active_move_lights,
-                );
-                publish_move_controller_states(
-                    &mut node,
-                    &options,
-                    &mut active_move_states,
-                    &mut HidMoveControllerStateReader,
-                    None,
-                    hid_controller_stream.as_mut(),
-                )?;
-                let controller_states: Vec<MuninnMoveControllerStateRecord> = active_move_states
-                    .iter()
-                    .filter_map(|state| state.latest_move_record.clone())
-                    .collect();
-                if let Ok(mut latest) = latest_move_controller_states.lock() {
-                    *latest = controller_states;
-                }
-                publish_move_tracker_health(&mut node, &mut active_move_marker_cameras)?;
-                publish_move_evidence_transport_health(
-                    &mut node,
-                    &options,
-                    move_evidence_transport_health.as_ref(),
-                )?;
-                publish_quest_access_if_requested(&mut node, &options)?;
-                let state = if active_stream_ids.is_empty() {
-                    "idle"
-                } else {
-                    "streaming"
-                };
-                publish_surface(&mut node, &options, state, &active_stream_ids)?;
-                publish_runtime_boundary_records(
-                    &mut node,
-                    &options,
-                    state,
-                    &active_stream_ids,
-                    &live_move_sources,
-                )?;
-                publish_obs_catalog_idle(&mut node, &options)?;
+            let mut node = open_node(&options, "muninn-daemon")?;
+            reconcile_move_identity_records(
+                &mut node,
+                &options,
+                &live_move_sources,
+                &active_move_states,
+            )?;
+            register_move_light_commands(&mut node, &options, &mut active_move_lights)?;
+            update_suppressed_default_move_light_paths(
+                &suppressed_default_move_light_paths,
+                &active_move_lights,
+            );
+            tick_move_light_commands(
+                &mut node,
+                &mut active_move_lights,
+                &mut HidMoveLightWriter,
+            )?;
+            update_suppressed_default_move_light_paths(
+                &suppressed_default_move_light_paths,
+                &active_move_lights,
+            );
+            publish_move_controller_states(
+                &mut node,
+                &options,
+                &mut active_move_states,
+                &mut HidMoveControllerStateReader,
+                None,
+                hid_controller_stream.as_mut(),
+            )?;
+            let controller_states: Vec<MuninnMoveControllerStateRecord> = active_move_states
+                .iter()
+                .filter_map(|state| state.latest_move_record.clone())
+                .collect();
+            if let Ok(mut latest) = latest_move_controller_states.lock() {
+                *latest = controller_states;
             }
+            publish_move_tracker_health(&mut node, &mut active_move_marker_cameras)?;
+            publish_move_evidence_transport_health(
+                &mut node,
+                &options,
+                move_evidence_transport_health.as_ref(),
+            )?;
+            publish_quest_access_if_requested(&mut node, &options)?;
+            publish_surface(&mut node, &options, "idle", &[], &live_move_sources)?;
             Ok(())
         })();
         if let Err(error) = tick {
@@ -520,7 +358,6 @@ fn serve(options: Options) -> Result<()> {
             && active_move_lights.is_empty()
             && active_move_states.is_empty()
             && active_move_marker_cameras.is_empty()
-            && active_capture_streams.is_empty()
             && !has_platform_default_move_lights
         {
             return Ok(());
@@ -528,7 +365,6 @@ fn serve(options: Options) -> Result<()> {
         let sleep = if !active_move_lights.is_empty()
             || !active_move_states.is_empty()
             || !active_move_marker_cameras.is_empty()
-            || !active_capture_streams.is_empty()
             || has_platform_default_move_lights
         {
             Duration::from_millis(250)
@@ -577,7 +413,7 @@ fn start_idunn_presence_worker(options: &Options) {
                     .as_millis()
                     .try_into()?;
                 let record = authority.presence(state, &detail, observed_at)?;
-                let node = activation_node(&options, "muninn-idunn-presence")?;
+                let node = open_node(&options, "muninn-idunn-presence")?;
                 node.publish_document_to_rudp_catalog(
                     record.target.clone(),
                     &record,
@@ -675,428 +511,22 @@ fn start_move_hue_program_sync_worker(
     runtime_program: Arc<Mutex<MuninnMoveHueProgramRecord>>,
 ) {
     let options = options.clone();
-    let mut activation_options = options.clone();
-    activation_options.store_path = options
-        .activation_store_path
-        .as_ref()
-        .cloned()
-        .unwrap_or_else(|| options.store_path.clone());
     thread::spawn(move || {
         loop {
             let key = move_hue_program_key(&options.host_id);
-            let main_program = open_node(&options, "muninn-move-hue-program-sync")
+            let program = open_node(&options, "muninn-move-hue-program-sync")
                 .ok()
-                .and_then(|node| node.get::<MuninnMoveHueProgramRecord>(&key).ok().flatten());
-            let activation_program = open_node(
-                &activation_options,
-                "muninn-move-hue-program-activation-sync",
-            )
-            .ok()
-            .and_then(|node| node.get::<MuninnMoveHueProgramRecord>(&key).ok().flatten());
-            let program = [main_program, activation_program]
-                .into_iter()
-                .flatten()
-                .filter(|program| validate_move_hue_program(program).is_ok())
-                .max_by_key(|program| unix_timestamp_sort_key(&program.updated_at));
+                .and_then(|node| node.get::<MuninnMoveHueProgramRecord>(&key).ok().flatten())
+                .filter(|program| validate_move_hue_program(program).is_ok());
             if let Some(program) = program
                 && let Ok(mut current) = runtime_program.lock()
                 && *current != program
             {
-                *current = program.clone();
-                if let Ok(mut node) = open_node(&options, "muninn-move-hue-program-projection") {
-                    let _ = node.put(&key, &program);
-                }
+                *current = program;
             }
             thread::sleep(Duration::from_millis(250));
         }
     });
-}
-
-const MUNINN_VIDEO_CODECS: [&str; 1] = ["h264"];
-const MUNINN_AUDIO_CODECS: [&str; 1] = ["pcm-f32le-interleaved"];
-
-fn activation_node(options: &Options, runtime_id: &str) -> Result<cultmesh_rs::CultMeshNode> {
-    let mut activation_options = options.clone();
-    activation_options.store_path = options
-        .activation_store_path
-        .as_ref()
-        .cloned()
-        .unwrap_or_else(|| options.store_path.clone());
-    open_node(&activation_options, runtime_id)
-}
-
-/// The producer-agnostic request as a Muninn command, or why it cannot be one.
-fn command_from_media_stream_request(
-    options: &Options,
-    request: &GameCultMediaStreamRequestRecord,
-) -> Result<MuninnCaptureStreamCommandRecord> {
-    validate_media_stream_request(request)?;
-    if !request.video_source_id.is_empty()
-        && !MUNINN_VIDEO_CODECS.contains(&request.video_codec.as_str())
-    {
-        return Err(anyhow!(
-            "this producer encodes video as {:?}, not {:?}",
-            MUNINN_VIDEO_CODECS,
-            request.video_codec
-        ));
-    }
-    if !request.audio_source_id.is_empty()
-        && !MUNINN_AUDIO_CODECS.contains(&request.audio_codec.as_str())
-    {
-        return Err(anyhow!(
-            "this producer emits audio as {:?}, not {:?}",
-            MUNINN_AUDIO_CODECS,
-            request.audio_codec
-        ));
-    }
-    Ok(MuninnCaptureStreamCommandRecord {
-        command_id: request.request_id.clone(),
-        host_id: options.host_id.clone(),
-        stream_id: request.stream_id.clone(),
-        state: "pending".to_string(),
-        action: request.action.clone(),
-        // The receiver dials Muninn; the command names nowhere to send.
-        target_host: String::new(),
-        port: 0,
-        obs_target_host: None,
-        obs_port: 0,
-        media_transport: "rudp".to_string(),
-        media_packet_bytes: if request.media_packet_bytes == 0 {
-            options.media_packet_bytes as u32
-        } else {
-            request.media_packet_bytes
-        },
-        requested_by: request.receiver_id.clone(),
-        detail: format!("media stream request {}", request.request_id),
-        // Muninn's own clock, in Muninn's own format. The command engine orders
-        // commands by comparing these strings; a consumer's RFC 3339 stamp sorts
-        // below every `unix-` stamp and would lose to any command ever stored.
-        updated_at: timestamp()?,
-        rudp_video_bitrate_kbps: request.video_bitrate_kbps,
-        rudp_latency_budget_ms: request.latency_budget_ms,
-        video_source_id: if request.video_source_id.is_empty() {
-            MUNINN_DISABLED_VIDEO_SOURCE_ID.to_string()
-        } else {
-            request.video_source_id.clone()
-        },
-        audio_source_id: if request.audio_source_id.is_empty() {
-            MUNINN_DISABLED_AUDIO_SOURCE_ID.to_string()
-        } else {
-            request.audio_source_id.clone()
-        },
-    })
-}
-
-/// Pulls `gamecult.media_stream_request` documents addressed to this host
-/// from Odin and turns each new one into a capture command the existing
-/// tick already knows how to run. A request that asks for a codec this
-/// producer cannot encode is answered `failed` without becoming a command.
-fn sync_media_stream_requests(options: &Options, answered: &mut HashMap<String, (String, String)>) {
-    let Some(target) = resolve_odin_cultmesh_uri(options) else {
-        return;
-    };
-    let mut node = match activation_node(options, "muninn-media-stream-requests") {
-        Ok(node) => node,
-        Err(error) => {
-            eprintln!(
-                "Muninn could not open the activation store for media stream requests: {error:#}"
-            );
-            return;
-        }
-    };
-    if let Err(error) = node.pull_rudp_catalog_snapshot(CultMeshRudpSnapshotOptions {
-        target,
-        runtime_id: format!("muninn-{}-media-stream-requests", options.host_id),
-        schema_ids: Some(vec![GAMECULT_MEDIA_STREAM_REQUEST_SCHEMA.to_string()]),
-        connect_timeout: Duration::from_millis(2000),
-        response_timeout: Duration::from_millis(5000),
-        resend_delay_ms: 15,
-        ..CultMeshRudpSnapshotOptions::default()
-    }) {
-        eprintln!("Muninn could not pull media stream requests from Odin: {error:#}");
-        return;
-    }
-    let requests = match node.cache().get_all::<GameCultMediaStreamRequestRecord>() {
-        Ok(requests) => requests,
-        Err(error) => {
-            eprintln!("Muninn could not read media stream requests: {error:#}");
-            return;
-        }
-    };
-    for request in requests {
-        if request.producer_id != options.host_id || request.state != "pending" {
-            continue;
-        }
-        if answered.contains_key(&request.request_id) {
-            continue;
-        }
-        if let Ok(Some(_)) = node.get::<MuninnCaptureStreamCommandRecord>(&request.request_id) {
-            continue;
-        }
-        let command = match command_from_media_stream_request(options, &request) {
-            Ok(command) => command,
-            Err(error) => {
-                answer_media_stream_request(
-                    options,
-                    target,
-                    &request,
-                    "failed",
-                    &format!("{error:#}"),
-                    answered,
-                );
-                continue;
-            }
-        };
-        if let Err(error) = node.put(&command.command_id, &command) {
-            eprintln!(
-                "Muninn could not record media stream request {} as a command: {error:#}",
-                request.request_id
-            );
-        }
-    }
-}
-
-/// Writes each request-derived command's outcome back onto the request it
-/// came from, so the consumer watches one document.
-fn answer_media_stream_requests(
-    options: &Options,
-    answered: &mut HashMap<String, (String, String)>,
-) {
-    let Some(target) = resolve_odin_cultmesh_uri(options) else {
-        return;
-    };
-    let Ok(node) = activation_node(options, "muninn-media-stream-answers") else {
-        return;
-    };
-    let Ok(requests) = node.cache().get_all::<GameCultMediaStreamRequestRecord>() else {
-        return;
-    };
-    for request in requests {
-        if request.producer_id != options.host_id {
-            continue;
-        }
-        let Ok(Some(command)) = node.get::<MuninnCaptureStreamCommandRecord>(&request.request_id)
-        else {
-            continue;
-        };
-        let state = match command.state.as_str() {
-            "pending" => "pending",
-            "running" => "running",
-            "completed" | "superseded" => "stopped",
-            _ => "failed",
-        };
-        answer_media_stream_request(options, target, &request, state, &command.detail, answered);
-    }
-}
-
-fn answer_media_stream_request(
-    options: &Options,
-    target: SocketAddr,
-    request: &GameCultMediaStreamRequestRecord,
-    state: &str,
-    detail: &str,
-    answered: &mut HashMap<String, (String, String)>,
-) {
-    let already = answered.get(&request.request_id);
-    if already.is_some_and(|(previous_state, previous_detail)| {
-        previous_state == state && previous_detail == detail
-    }) {
-        return;
-    }
-    let Ok(updated_at) = timestamp() else {
-        return;
-    };
-    let answer = GameCultMediaStreamRequestRecord {
-        state: state.to_string(),
-        detail: detail.to_string(),
-        updated_at,
-        ..request.clone()
-    };
-    let Ok(node) = activation_node(options, "muninn-media-stream-answers") else {
-        return;
-    };
-    match node.publish_document_to_rudp_catalog(
-        media_stream_request_key(&request.stream_id, &request.receiver_id),
-        &answer,
-        CultMeshRudpDocumentPublishOptions {
-            target,
-            runtime_id: muninn_daemon_id(options),
-            source_role: Some("media-stream-producer".to_string()),
-            tags: vec!["gamecult.media-stream-request".to_string()],
-            ..CultMeshRudpDocumentPublishOptions::default()
-        },
-    ) {
-        Ok(()) => {
-            answered.insert(
-                request.request_id.clone(),
-                (state.to_string(), detail.to_string()),
-            );
-        }
-        Err(error) => eprintln!(
-            "Muninn could not answer media stream request {}: {error:#}",
-            request.request_id
-        ),
-    }
-}
-
-/// What this host offers, in the producer-agnostic shape a picker is built
-/// from. Published beside the Muninn-specific catalog so nothing that reads
-/// the old one breaks while consumers move.
-fn media_stream_advertisement(
-    options: &Options,
-    streaming: bool,
-) -> Result<GameCultMediaStreamAdvertisementRecord> {
-    let video_sources = video_source_catalog(options);
-    let audio_sources = audio_source_catalog(options);
-    Ok(GameCultMediaStreamAdvertisementRecord {
-        stream_id: options.stream_id.clone(),
-        producer_id: options.host_id.clone(),
-        label: format!("{} screen and loopback A/V", options.host_id),
-        state: if streaming { "streaming" } else { "available" }.to_string(),
-        video_source_ids: video_sources
-            .iter()
-            .map(|source| source.id.clone())
-            .collect(),
-        video_source_labels: video_sources
-            .iter()
-            .map(|source| source.label.clone())
-            .collect(),
-        audio_source_ids: audio_sources
-            .iter()
-            .map(|source| source.id.clone())
-            .collect(),
-        audio_source_labels: audio_sources
-            .iter()
-            .map(|source| source.label.clone())
-            .collect(),
-        video_codecs: MUNINN_VIDEO_CODECS
-            .iter()
-            .map(|codec| codec.to_string())
-            .collect(),
-        audio_codecs: MUNINN_AUDIO_CODECS
-            .iter()
-            .map(|codec| codec.to_string())
-            .collect(),
-        audio_sample_rate: options.audio_sample_rate,
-        audio_channels: options.audio_channels,
-        default_video_bitrate_kbps: options.rudp_video_bitrate_kbps,
-        default_latency_budget_ms: options.rudp_latency_budget_ms,
-        media_packet_bytes: options.media_packet_bytes as u32,
-        media_endpoint: advertised_media_endpoint(options)?,
-        media_connection_id: MUNINN_MEDIA_RUDP_CONNECTION_ID,
-        updated_at: timestamp()?,
-    })
-}
-
-/// Where receivers are told to dial. `--media-rudp-advertise` wins; else the
-/// bind address when it names a real interface; else the host the command
-/// ingress advertises, on the media port. A `0.0.0.0` bind with nothing to
-/// advertise is an error, not a guess: a wrong address here is a stream
-/// nobody can reach and no log line saying why.
-fn advertised_media_endpoint(options: &Options) -> Result<String> {
-    if let Some(advertise) = options
-        .media_rudp_advertise
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        return Ok(advertise.to_string());
-    }
-    if !options.media_rudp_bind.ip().is_unspecified() {
-        return Ok(options.media_rudp_bind.to_string());
-    }
-    if let Some((host, _)) = options
-        .command_rudp_advertise
-        .as_deref()
-        .and_then(|value| value.rsplit_once(':'))
-    {
-        return Ok(format!("{host}:{}", options.media_rudp_bind.port()));
-    }
-    Err(anyhow!(
-        "Muninn cannot advertise a media endpoint: --media-rudp-bind {} names no reachable address and --media-rudp-advertise was not given",
-        options.media_rudp_bind
-    ))
-}
-
-fn tick_capture_stream_commands(
-    options: &Options,
-    active: &mut Vec<ActiveCaptureStreamCommand>,
-) -> Result<Vec<String>> {
-    reap_capture_stream_children(options, active)?;
-    let mut activation_options = options.clone();
-    activation_options.store_path = options
-        .activation_store_path
-        .as_ref()
-        .cloned()
-        .unwrap_or_else(|| options.store_path.clone());
-    let mut node = open_node(&activation_options, "muninn-activation-controller")?;
-    let mut commands = node.cache().get_all::<MuninnCaptureStreamCommandRecord>()?;
-    commands.sort_by(|left, right| left.updated_at.cmp(&right.updated_at));
-    let latest_command_by_stream = latest_capture_stream_command_ids(&commands, &options.host_id);
-    for command in commands {
-        if command.host_id != options.host_id {
-            continue;
-        }
-        let command_stream_key = canonical_muninn_stream_id(&command.stream_id);
-        if let Some(latest_command_id) = latest_command_by_stream.get(&command_stream_key) {
-            if latest_command_id != &command.command_id {
-                supersede_capture_stream_command(&mut node, command, latest_command_id)?;
-                continue;
-            }
-        }
-        match (command.action.as_str(), command.state.as_str()) {
-            ("start", "pending") => {
-                start_capture_stream_command(options, &mut node, active, command)?;
-            }
-            ("stop", "pending") => {
-                stop_capture_stream_command(&mut node, active, command)?;
-            }
-            ("start", "running") => {
-                if !active
-                    .iter()
-                    .any(|session| session.command_id == command.command_id)
-                {
-                    start_capture_stream_command(options, &mut node, active, command)?;
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(active
-        .iter()
-        .map(|session| session.stream_id.clone())
-        .collect())
-}
-
-fn pull_odin_obs_catalog_snapshot(node: &mut cultmesh_rs::CultMeshNode, options: &Options) {
-    let Some(target) = resolve_odin_cultmesh_uri(options) else {
-        return;
-    };
-    if let Err(error) = node.pull_rudp_catalog_snapshot(CultMeshRudpSnapshotOptions {
-        target,
-        runtime_id: format!("muninn-{}-obs-catalog-client", options.host_id),
-        schema_ids: Some(vec![MUNINN_OBS_STREAM_CATALOG_SCHEMA.to_string()]),
-        connect_timeout: Duration::from_millis(2000),
-        response_timeout: Duration::from_millis(5000),
-        resend_delay_ms: 15,
-        ..CultMeshRudpSnapshotOptions::default()
-    }) {
-        eprintln!("Muninn could not pull OBS catalog from Odin: {error:#}");
-    }
-}
-
-fn obs_catalog_status(options: Options) -> Result<()> {
-    ensure_state_dirs(&options)?;
-    let mut node = open_node(&options, "muninn-obs-catalog-client")?;
-    pull_odin_obs_catalog_snapshot(&mut node, &options);
-    let catalogs = node.cache().get_all::<MuninnObsStreamCatalogRecord>()?;
-    if catalogs.is_empty() {
-        return Err(anyhow!(
-            "Odin did not return any {} records for OBS discovery",
-            MUNINN_OBS_STREAM_CATALOG_SCHEMA
-        ));
-    }
-    Ok(())
 }
 
 fn resolve_odin_cultmesh_uri(options: &Options) -> Option<SocketAddr> {
@@ -1111,484 +541,6 @@ fn resolve_odin_cultmesh_uri(options: &Options) -> Option<SocketAddr> {
             None
         }
     }
-}
-
-fn latest_capture_stream_command_ids(
-    commands: &[MuninnCaptureStreamCommandRecord],
-    host_id: &str,
-) -> HashMap<String, String> {
-    // Every command competes, terminal ones included: a newer command that
-    // was already handled must still shadow an older pending one. What must
-    // not happen is a dead command being re-stamped newer than the command
-    // that killed it; the terminal writers below keep the record's own stamp.
-    let mut latest_command_by_stream = HashMap::new();
-    for command in commands.iter().filter(|command| command.host_id == host_id) {
-        latest_command_by_stream.insert(
-            canonical_muninn_stream_id(&command.stream_id),
-            command.command_id.clone(),
-        );
-    }
-    latest_command_by_stream
-}
-
-fn latest_capture_stream_command_key(host_id: &str, stream_id: &str) -> String {
-    format!(
-        "{}:{}:capture-stream:latest",
-        host_id,
-        canonical_muninn_stream_id(stream_id)
-    )
-}
-
-fn supersede_capture_stream_command(
-    node: &mut cultmesh_rs::CultMeshNode,
-    command: MuninnCaptureStreamCommandRecord,
-    latest_command_id: &str,
-) -> Result<()> {
-    if capture_stream_command_is_terminal(&command.state) {
-        return Ok(());
-    }
-    let command_id = command.command_id.clone();
-    node.put(
-        &command_id,
-        &MuninnCaptureStreamCommandRecord {
-            state: "completed".to_string(),
-            detail: format!("Superseded by newer command {latest_command_id}."),
-            // The stamp is the command's ordinal, not a last-touched time. A
-            // superseded record re-stamped now would outrank the command that
-            // superseded it on the next tick and respawn itself (2026-09-10:
-            // a July start did exactly that to the stop that ended it).
-            ..command
-        },
-    )?;
-    Ok(())
-}
-
-fn capture_stream_command_is_terminal(state: &str) -> bool {
-    matches!(state, "completed" | "failed")
-}
-
-fn reap_capture_stream_children(
-    options: &Options,
-    active: &mut Vec<ActiveCaptureStreamCommand>,
-) -> Result<()> {
-    let Some(activation_store_path) = options.activation_store_path.as_ref() else {
-        return Ok(());
-    };
-    let mut index = 0;
-    while index < active.len() {
-        match active[index].child.try_wait()? {
-            Some(status) => {
-                let mut activation_options = options.clone();
-                activation_options.store_path = activation_store_path.clone();
-                let mut node = open_node(&activation_options, "muninn-activation-controller")?;
-                if let Some(command) =
-                    node.get::<MuninnCaptureStreamCommandRecord>(&active[index].command_id)?
-                {
-                    let command_id = command.command_id.clone();
-                    let state = if status.success() {
-                        "completed"
-                    } else {
-                        "failed"
-                    };
-                    node.put(
-                        &command_id,
-                        &MuninnCaptureStreamCommandRecord {
-                            state: state.to_string(),
-                            detail: format!(
-                                "activation child exited with {status} at {}",
-                                timestamp()?
-                            ),
-                            ..command
-                        },
-                    )?;
-                }
-                active.remove(index);
-            }
-            None => index += 1,
-        }
-    }
-    Ok(())
-}
-
-fn start_capture_stream_command(
-    options: &Options,
-    node: &mut cultmesh_rs::CultMeshNode,
-    active: &mut Vec<ActiveCaptureStreamCommand>,
-    command: MuninnCaptureStreamCommandRecord,
-) -> Result<()> {
-    let command_stream_key = canonical_muninn_stream_id(&command.stream_id);
-    if let Some(session) = active
-        .iter_mut()
-        .find(|session| session.stream_id == command_stream_key)
-    {
-        if capture_stream_commands_start_equivalent(&session.command, &command) {
-            // The same running command comes through here every tick. Writing
-            // it back with a fresh stamp made a running command the newest
-            // forever, so no request could ever outrank it: a July start kept
-            // winning against every request sent tonight until this was cut.
-            if session.command_id == command.command_id && command.state == "running" {
-                return Ok(());
-            }
-            eprintln!(
-                "Muninn serve kept existing capture stream {} for command {} bitrate_kbps={} latency_budget_ms={}.",
-                command.stream_id,
-                command.command_id,
-                command_rudp_video_bitrate_kbps(&command),
-                command_rudp_latency_budget_ms(&command)
-            );
-            let running = MuninnCaptureStreamCommandRecord {
-                state: "running".to_string(),
-                detail: format!(
-                    "Muninn serve kept existing activation child from command {}.",
-                    session.command_id
-                ),
-                ..command.clone()
-            };
-            node.put(&running.command_id, &running)?;
-            session.command_id = running.command_id.clone();
-            session.command = running;
-            return Ok(());
-        }
-    }
-
-    for session in active.iter_mut() {
-        if session.stream_id == command_stream_key {
-            terminate_child_tree(&mut session.child);
-            let _ = session.child.wait();
-        }
-    }
-    active.retain(|session| session.stream_id != command_stream_key);
-
-    eprintln!(
-        "Muninn serve spawning capture stream {} bitrate_kbps={} latency_budget_ms={}.",
-        command.stream_id,
-        command_rudp_video_bitrate_kbps(&command),
-        command_rudp_latency_budget_ms(&command)
-    );
-    let child = spawn_capture_stream_activation(options, &command)?;
-    // State changes; the stamp is the command's ordinal and stays.
-    let running = MuninnCaptureStreamCommandRecord {
-        state: "running".to_string(),
-        detail: "Muninn serve spawned the local activation child.".to_string(),
-        ..command.clone()
-    };
-    node.put(&running.command_id, &running)?;
-    active.push(ActiveCaptureStreamCommand {
-        command_id: command.command_id.clone(),
-        stream_id: command_stream_key,
-        command,
-        child,
-    });
-    Ok(())
-}
-
-fn capture_stream_commands_start_equivalent(
-    active: &MuninnCaptureStreamCommandRecord,
-    command: &MuninnCaptureStreamCommandRecord,
-) -> bool {
-    active.host_id == command.host_id
-        && canonical_muninn_stream_id(&active.stream_id)
-            == canonical_muninn_stream_id(&command.stream_id)
-        && active.action == "start"
-        && command.action == "start"
-        && active.target_host == command.target_host
-        && active.port == command.port
-        && active.media_transport == command.media_transport
-        && active.media_packet_bytes == command.media_packet_bytes
-        && command_rudp_video_bitrate_kbps(active) == command_rudp_video_bitrate_kbps(command)
-        && command_rudp_latency_budget_ms(active) == command_rudp_latency_budget_ms(command)
-        && command_video_source_id(active) == command_video_source_id(command)
-        && command_audio_source_id(active) == command_audio_source_id(command)
-}
-
-fn command_rudp_video_bitrate_kbps(command: &MuninnCaptureStreamCommandRecord) -> u32 {
-    if command.rudp_video_bitrate_kbps == 0 {
-        MUNINN_RUDP_MEDIA_VIDEO_BITRATE_KBPS
-    } else {
-        command.rudp_video_bitrate_kbps
-    }
-}
-
-fn command_rudp_latency_budget_ms(command: &MuninnCaptureStreamCommandRecord) -> u32 {
-    if command.rudp_latency_budget_ms == 0 {
-        MUNINN_RUDP_MEDIA_DEFAULT_LATENCY_BUDGET_MS as u32
-    } else {
-        clamp_latency_budget_ms(command.rudp_latency_budget_ms)
-    }
-}
-
-fn canonical_muninn_stream_id(stream_id: &str) -> String {
-    for suffix in [".rudp"] {
-        if let Some(prefix) = stream_id.strip_suffix(suffix) {
-            return prefix.to_string();
-        }
-    }
-    if let Some((prefix, suffix)) = stream_id.rsplit_once(':') {
-        if !suffix.is_empty() && suffix.chars().all(|ch| ch.is_ascii_digit()) {
-            return prefix.to_string();
-        }
-    }
-    stream_id.to_string()
-}
-
-fn command_video_source_id(command: &MuninnCaptureStreamCommandRecord) -> &str {
-    if command.video_source_id.is_empty() {
-        "display:0"
-    } else {
-        command.video_source_id.as_str()
-    }
-}
-
-fn command_audio_source_id(command: &MuninnCaptureStreamCommandRecord) -> &str {
-    if command.audio_source_id.is_empty() {
-        "wasapi-loopback:Realtek"
-    } else {
-        command.audio_source_id.as_str()
-    }
-}
-
-fn command_requests_video(command: &MuninnCaptureStreamCommandRecord) -> bool {
-    command_video_source_id(command) != MUNINN_DISABLED_VIDEO_SOURCE_ID
-}
-
-fn command_requests_audio(command: &MuninnCaptureStreamCommandRecord) -> bool {
-    command_audio_source_id(command) != MUNINN_DISABLED_AUDIO_SOURCE_ID
-}
-
-fn stop_capture_stream_command(
-    node: &mut cultmesh_rs::CultMeshNode,
-    active: &mut Vec<ActiveCaptureStreamCommand>,
-    command: MuninnCaptureStreamCommandRecord,
-) -> Result<()> {
-    let mut stopped = false;
-    let command_stream_key = canonical_muninn_stream_id(&command.stream_id);
-    let mut index = 0;
-    while index < active.len() {
-        if active[index].stream_id == command_stream_key {
-            terminate_child_tree(&mut active[index].child);
-            let _ = active[index].child.wait();
-            active.remove(index);
-            stopped = true;
-        } else {
-            index += 1;
-        }
-    }
-    let command_id = command.command_id.clone();
-    node.put(
-        &command_id,
-        &MuninnCaptureStreamCommandRecord {
-            state: "completed".to_string(),
-            detail: if stopped {
-                "Muninn serve stopped the active capture stream.".to_string()
-            } else {
-                "No active capture stream matched the stop request.".to_string()
-            },
-            updated_at: timestamp()?,
-            ..command
-        },
-    )?;
-    Ok(())
-}
-
-fn terminate_child_tree(child: &mut Child) {
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill.exe")
-            .args(["/PID", &child.id().to_string(), "/T", "/F"])
-            .status();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = child.kill();
-    }
-}
-
-fn spawn_capture_stream_activation(
-    options: &Options,
-    command: &MuninnCaptureStreamCommandRecord,
-) -> Result<Child> {
-    let exe = env::current_exe().context("resolving current Muninn executable")?;
-    let activation_stderr = options.log_root.join(format!(
-        "muninn-activation-{}.err.log",
-        safe_log_component(&command.command_id)
-    ));
-    let mut args = vec![
-        "activate".to_string(),
-        "--store".to_string(),
-        options.store_path.display().to_string(),
-        "--host".to_string(),
-        options.host_id.clone(),
-        "--stream".to_string(),
-        command.stream_id.clone(),
-        "--target-host".to_string(),
-        command.target_host.clone(),
-        "--port".to_string(),
-        command.port.to_string(),
-        "--media-transport".to_string(),
-        command.media_transport.clone(),
-        "--media-packet-bytes".to_string(),
-        command.media_packet_bytes.to_string(),
-        "--rudp-video-bitrate-kbps".to_string(),
-        command_rudp_video_bitrate_kbps(command).to_string(),
-        "--rudp-latency-budget-ms".to_string(),
-        command_rudp_latency_budget_ms(command).to_string(),
-    ];
-    if command_requests_video(command) {
-        let output_index = video_source_output_index(command_video_source_id(command))
-            .unwrap_or(options.ddagrab_output_index);
-        args.extend([
-            "--ddagrab-output-index".to_string(),
-            output_index.to_string(),
-        ]);
-    } else {
-        args.push("--no-video".to_string());
-    }
-    if command_requests_audio(command) {
-        args.extend([
-            "--audio-source-id".to_string(),
-            command_audio_source_id(command).to_string(),
-        ]);
-    } else {
-        args.push("--no-audio".to_string());
-    }
-    args.extend([
-        "--media-rudp-bind".to_string(),
-        options.media_rudp_bind.to_string(),
-    ]);
-    args.extend([
-        "--audio-sample-rate".to_string(),
-        options.audio_sample_rate.to_string(),
-        "--audio-channels".to_string(),
-        options.audio_channels.to_string(),
-        "--ffmpeg".to_string(),
-        options.ffmpeg_path.clone(),
-        "--loopback-script".to_string(),
-        options.loopback_script.display().to_string(),
-        "--log-root".to_string(),
-        options.log_root.display().to_string(),
-    ]);
-    Command::new(exe)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(fs::File::create(&activation_stderr).with_context(|| {
-            format!(
-                "creating activation stderr log {}",
-                activation_stderr.display()
-            )
-        })?)
-        .spawn()
-        .context("spawning daemon-owned Muninn capture activation child")
-}
-
-fn video_source_id_for_options(options: &Options) -> String {
-    if options.capture_video {
-        format!("display:{}", options.ddagrab_output_index)
-    } else {
-        MUNINN_DISABLED_VIDEO_SOURCE_ID.to_string()
-    }
-}
-
-fn video_source_label_for_options(options: &Options) -> String {
-    format!(
-        "{} display {}",
-        options.host_id,
-        options.ddagrab_output_index + 1
-    )
-}
-
-fn audio_source_id_for_options(options: &Options) -> String {
-    if options.capture_audio {
-        if let Some(source_id) = options.audio_source_id_override.as_ref() {
-            if parse_audio_source_spec(source_id).is_some() {
-                return source_id.clone();
-            }
-        }
-        format!("wasapi-loopback:{}", options.audio_device)
-    } else {
-        MUNINN_DISABLED_AUDIO_SOURCE_ID.to_string()
-    }
-}
-
-fn audio_source_label_for_options(options: &Options) -> String {
-    let spec = audio_source_spec_for_options(options);
-    match spec.kind {
-        AudioSourceKind::Loopback => {
-            format!("{} loopback ({})", options.host_id, spec.device)
-        }
-        AudioSourceKind::Input => format!("{} input ({})", options.host_id, spec.device),
-    }
-}
-
-fn video_source_catalog(options: &Options) -> Vec<CatalogSource> {
-    if options.video_sources.is_empty() {
-        vec![CatalogSource {
-            id: video_source_id_for_options(options),
-            label: video_source_label_for_options(options),
-        }]
-    } else {
-        options.video_sources.clone()
-    }
-}
-
-fn audio_source_catalog(options: &Options) -> Vec<CatalogSource> {
-    if options.audio_sources.is_empty() {
-        vec![CatalogSource {
-            id: audio_source_id_for_options(options),
-            label: audio_source_label_for_options(options),
-        }]
-    } else {
-        options.audio_sources.clone()
-    }
-}
-
-fn video_source_output_index(source_id: &str) -> Option<u32> {
-    source_id
-        .strip_prefix("display:")
-        .and_then(|value| value.parse::<u32>().ok())
-}
-
-fn parse_audio_source_spec(source_id: &str) -> Option<AudioSourceSpec> {
-    let (kind, device) = if let Some(value) = source_id.strip_prefix("wasapi-loopback:") {
-        (AudioSourceKind::Loopback, value)
-    } else if let Some(value) = source_id.strip_prefix("wasapi-input:") {
-        (AudioSourceKind::Input, value)
-    } else {
-        return None;
-    };
-    let device = device.trim();
-    if device.is_empty() {
-        return None;
-    }
-    Some(AudioSourceSpec {
-        kind,
-        device: device.to_string(),
-    })
-}
-
-fn audio_source_spec_for_options(options: &Options) -> AudioSourceSpec {
-    if let Some(source_id) = options.audio_source_id_override.as_ref() {
-        if let Some(spec) = parse_audio_source_spec(source_id) {
-            return spec;
-        }
-    }
-    AudioSourceSpec {
-        kind: AudioSourceKind::Loopback,
-        device: options.audio_device.clone(),
-    }
-}
-
-fn safe_log_component(value: &str) -> String {
-    value
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect()
 }
 
 fn active_move_state_sources(sources: Vec<MoveStateSource>) -> Vec<ActiveMoveStateSource> {
@@ -1963,604 +915,66 @@ struct MoveEvidenceTransportCounters {
     remote_sends: AtomicU64,
 }
 
-fn activate(options: Options) -> Result<()> {
-    activate_rudp(options)
-}
-
-/// A real-time media producer on a host that is also running a game. At
-/// normal priority the mux loop is starved whenever the game wants the CPU:
-/// measured 2026-09-11 on Raven at 93% total load, video backed up 1.5 s and
-/// expired wholesale. High is what OBS offers for the same reason.
-///
-/// Windows hands a priority class down to a child only when it is *below*
-/// normal, so the capture and encoder children are raised explicitly at
-/// spawn (`media_child_priority`). Found the hard way on a live stream: the
-/// mux child was above-normal, its encoder was at normal on a host at 99.8%
-/// CPU, and 790 chunks per 10 s went missing with a one-second backlog;
-/// raising the encoder in place took that to 116 and 60.
-#[cfg(windows)]
-fn raise_media_process_priority() {
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, HIGH_PRIORITY_CLASS, SetPriorityClass,
-    };
-    // SAFETY: the current process handle is always valid; SetPriorityClass
-    // has no memory-safety preconditions.
-    let raised = unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) };
-    if raised == 0 {
-        eprintln!("Muninn could not raise the media process priority; continuing at normal.");
-    }
-}
-
-#[cfg(not(windows))]
-fn raise_media_process_priority() {}
-
-/// The priority class a capture or encoder child is spawned with. The video
-/// encoder shares the mux loop's class; the audio pipeline runs one below so
-/// a PCM pump cannot starve the frames.
-#[derive(Clone, Copy)]
-enum MediaChildPriority {
-    Video,
-    Audio,
-}
-
-#[cfg(windows)]
-fn media_child_priority(command: &mut Command, priority: MediaChildPriority) -> &mut Command {
-    use std::os::windows::process::CommandExt;
-    use windows_sys::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS};
-    command.creation_flags(match priority {
-        MediaChildPriority::Video => HIGH_PRIORITY_CLASS,
-        MediaChildPriority::Audio => ABOVE_NORMAL_PRIORITY_CLASS,
-    })
-}
-
-#[cfg(not(windows))]
-fn media_child_priority(command: &mut Command, _priority: MediaChildPriority) -> &mut Command {
-    command
-}
-
-fn activate_rudp(options: Options) -> Result<()> {
-    raise_media_process_priority();
-    ensure_state_dirs(&options)?;
-    let mut node = open_node(&options, "muninn-activation")?;
-    let plan = build_mux_plan(&options, timestamp()?);
-    write_command_file(&plan)?;
-
-    let supervisor_pid = std::process::id();
-    let mut restart_count = 0;
-
-    loop {
-        publish_surface(
-            &mut node,
-            &options,
-            "active",
-            std::slice::from_ref(&options.stream_id),
-        )?;
-        publish_runtime_boundary_records(
-            &mut node,
-            &options,
-            "active",
-            std::slice::from_ref(&options.stream_id),
-            &[],
-        )?;
-
-        match run_rudp_mux_once(&options, &plan, &mut node, supervisor_pid, restart_count) {
-            Ok(restart) => {
-                restart_count += 1;
-                publish_stream(
-                    &mut node,
-                    &options,
-                    &plan,
-                    "restarting",
-                    supervisor_pid,
-                    None,
-                    restart_count,
-                    &restart.detail,
-                )?;
-                thread::sleep(restart.delay);
-            }
-            Err(error) => {
-                restart_count += 1;
-                publish_stream(
-                    &mut node,
-                    &options,
-                    &plan,
-                    "failed",
-                    supervisor_pid,
-                    None,
-                    restart_count,
-                    &format!("RUDP mux failed: {error:#}"),
-                )?;
-                return Err(error);
-            }
-        }
-    }
-}
-
-struct RudpMuxRestart {
-    detail: String,
-    delay: Duration,
-}
-
-fn rudp_media_activity_detail(options: &Options) -> String {
-    match (options.capture_video, options.capture_audio) {
-        (true, true) => "typed video/audio access units are publishing over CultNet RUDP media",
-        (true, false) => "typed video access units are publishing over CultNet RUDP media",
-        (false, true) => "typed audio packets are publishing over CultNet RUDP media",
-        (false, false) => "Muninn RUDP media is idle",
-    }
-    .to_string()
-}
-
-fn republish_running_stream_if_due(
-    node: &mut cultmesh_rs::CultMeshNode,
-    options: &Options,
-    plan: &MuxPlan,
-    supervisor_pid: u32,
-    mux_pid: u32,
-    restart_count: u32,
-    last_stream_publish_at: &mut Instant,
-) -> Result<()> {
-    if last_stream_publish_at.elapsed()
-        < Duration::from_millis(MUNINN_RUDP_ACTIVE_CATALOG_REPUBLISH_MS)
-    {
-        return Ok(());
-    }
-    publish_stream(
-        node,
-        options,
-        plan,
-        "running",
-        supervisor_pid,
-        Some(mux_pid),
-        restart_count,
-        &rudp_media_activity_detail(options),
-    )?;
-    *last_stream_publish_at = Instant::now();
-    Ok(())
-}
-
-fn run_rudp_mux_once(
-    options: &Options,
-    plan: &MuxPlan,
-    node: &mut cultmesh_rs::CultMeshNode,
-    supervisor_pid: u32,
-    restart_count: u32,
-) -> Result<RudpMuxRestart> {
-    let timestamp = timestamp()?;
-    let loopback_stderr = options
-        .log_root
-        .join(format!("muninn-{timestamp}.loopback.err.log"));
-    let video_ffmpeg_stderr = options
-        .log_root
-        .join(format!("muninn-{timestamp}.ffmpeg-video.err.log"));
-    let audio_ffmpeg_stderr = options
-        .log_root
-        .join(format!("muninn-{timestamp}.ffmpeg-audio.err.log"));
-
-    let mut loopback = if options.capture_audio {
-        Some(
-            media_child_priority(
-                &mut Command::new("powershell.exe"),
-                MediaChildPriority::Audio,
-            )
-            .args(loopback_args(options))
-            .stdout(Stdio::piped())
-            .stderr(fs::File::create(&loopback_stderr)?)
-            .spawn()
-            .with_context(|| {
-                format!(
-                    "starting loopback capture {}",
-                    options.loopback_script.display()
-                )
-            })?,
-        )
-    } else {
-        None
-    };
-    let loopback_stdout = if let Some(process) = loopback.as_mut() {
-        Some(
-            process
-                .stdout
-                .take()
-                .context("loopback stdout was not piped")?,
-        )
-    } else {
-        None
-    };
-
-    let mut video_ffmpeg = if options.capture_video {
-        Some(
-            media_child_priority(
-                &mut Command::new(&options.ffmpeg_path),
-                MediaChildPriority::Video,
-            )
-            .args(rudp_video_ffmpeg_args(options))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(fs::File::create(&video_ffmpeg_stderr)?)
-            .spawn()
-            .with_context(|| format!("starting {} video encoder", options.ffmpeg_path))?,
-        )
-    } else {
-        None
-    };
-    let video_ffmpeg_stdout = if let Some(process) = video_ffmpeg.as_mut() {
-        Some(
-            process
-                .stdout
-                .take()
-                .context("video ffmpeg stdout was not piped")?,
-        )
-    } else {
-        None
-    };
-    let mut audio_ffmpeg = if options.capture_audio {
-        Some(
-            media_child_priority(
-                &mut Command::new(&options.ffmpeg_path),
-                MediaChildPriority::Audio,
-            )
-            .args(rudp_audio_ffmpeg_args(options))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(fs::File::create(&audio_ffmpeg_stderr)?)
-            .spawn()
-            .with_context(|| format!("starting {} audio encoder", options.ffmpeg_path))?,
-        )
-    } else {
-        None
-    };
-    let audio_ffmpeg_stdout = if let Some(process) = audio_ffmpeg.as_mut() {
-        Some(
-            process
-                .stdout
-                .take()
-                .context("audio ffmpeg stdout was not piped")?,
-        )
-    } else {
-        None
-    };
-    let audio_pump = match (loopback_stdout, audio_ffmpeg.as_mut()) {
-        (Some(mut reader), Some(process)) => {
-            let mut audio_ffmpeg_stdin = process
-                .stdin
-                .take()
-                .context("audio ffmpeg stdin was not piped")?;
-            Some(thread::spawn(move || -> Result<()> {
-                std::io::copy(&mut reader, &mut audio_ffmpeg_stdin)?;
-                Ok(())
-            }))
-        }
-        _ => None,
-    };
-
-    let mut video_sender = None;
-    let mut audio_sender = None;
-    let result = (|| -> Result<RudpMuxRestart> {
-        let media_profile = muninn_rudp_media_profile_for_options(options);
-        let policy = MediaSendPolicy::from_request(options.rudp_latency_budget_ms);
-        let hub = open_media_rudp_hub(options, &media_profile, &policy)?;
-        publish_stream(
-            node,
-            options,
-            plan,
-            "running",
-            supervisor_pid,
-            video_ffmpeg
-                .as_ref()
-                .map(Child::id)
-                .or_else(|| audio_ffmpeg.as_ref().map(Child::id)),
-            restart_count,
-            &rudp_media_activity_detail(options),
-        )?;
-        let mut last_stream_publish_at = Instant::now();
-
-        let (intake_tx, intake_rx) = media_intake_channel();
-        video_sender = if let Some(stdout) = video_ffmpeg_stdout {
-            Some(spawn_video_group_reader(
-                intake_tx.clone(),
-                stdout,
-                VideoAnnexBStreamSendConfig {
-                    stream_id: options.stream_id.clone(),
-                    session_id: format!("{}:{timestamp}:video", options.host_id),
-                    codec: media_profile.video_codec.to_string(),
-                    first_frame_id: 0,
-                    first_pts_ticks: 0,
-                    frame_duration_ticks: video_frame_duration_ticks(options)?,
-                    timebase_num: 1,
-                    timebase_den: 90_000,
-                    deadline_delay_ticks: policy.video_deadline_delay_ticks(),
-                    max_payload_bytes: options.media_packet_bytes.max(256),
-                    max_pending_bytes: options.media_packet_bytes.max(256) * 4096,
-                    source_runtime_id: options.host_id.clone(),
-                    source_role: "muninn.rudp.video".to_string(),
-                },
-                policy.clone(),
-            ))
-        } else {
-            None
-        };
-        audio_sender = if let Some(stdout) = audio_ffmpeg_stdout {
-            Some(spawn_audio_group_reader(
-                intake_tx.clone(),
-                stdout,
-                AudioPcmStreamSendConfig {
-                    stream_id: options.stream_id.clone(),
-                    session_id: format!("{}:{timestamp}:audio", options.host_id),
-                    codec: "pcm-f32le-interleaved".to_string(),
-                    first_packet_id: 0,
-                    first_pts_ticks: 0,
-                    packet_duration_ticks: 480,
-                    timebase_num: 1,
-                    timebase_den: options.audio_sample_rate,
-                    deadline_delay_ticks: policy.audio_deadline_delay_ticks(options.audio_sample_rate),
-                    channels: options.audio_channels,
-                    bytes_per_sample: 4,
-                    max_pending_bytes: 480usize
-                        .saturating_mul(options.audio_channels as usize)
-                        .saturating_mul(4)
-                        .saturating_mul(128),
-                    source_runtime_id: options.host_id.clone(),
-                    source_role: "muninn.rudp.audio".to_string(),
-                },
-                policy.clone(),
-            ))
-        } else {
-            None
-        };
-        drop(intake_tx);
-
-        let mut core = MediaSendCore::new(hub, &policy);
-        loop {
-            core.intake(&intake_rx, Duration::from_millis(5))?;
-            if core.send_next(Instant::now())? {
-                core.service_control(Instant::now())?;
-            } else if core.finished() {
-                break Ok(RudpMuxRestart {
-                    detail: format!("encoder stdout ended; {}", core.progress_detail()),
-                    delay: default_rudp_mux_restart_delay(restart_count),
-                });
-            } else {
-                core.service_control(Instant::now())?;
-            }
-            republish_running_stream_if_due(
-                node,
-                options,
-                plan,
-                supervisor_pid,
-                video_ffmpeg
-                    .as_ref()
-                    .map(Child::id)
-                    .or_else(|| audio_ffmpeg.as_ref().map(Child::id))
-                    .unwrap_or(supervisor_pid),
-                restart_count,
-                &mut last_stream_publish_at,
-            )?;
-        }
-    })();
-
-    if let Some(process) = video_ffmpeg.as_mut() {
-        let _ = process.kill();
-        let _ = process.wait();
-    }
-    if let Some(process) = audio_ffmpeg.as_mut() {
-        let _ = process.kill();
-        let _ = process.wait();
-    }
-    if let Some(process) = loopback.as_mut() {
-        let _ = process.kill();
-        let _ = process.wait();
-    }
-    if let Some(pump) = audio_pump {
-        let _ = pump.join();
-    }
-    if let Some(sender) = video_sender {
-        let _ = sender.join();
-    }
-    if let Some(sender) = audio_sender {
-        let _ = sender.join();
-    }
-    result
-}
-
-fn default_rudp_mux_restart_delay(restart_count: u32) -> Duration {
-    Duration::from_secs((2 + restart_count).min(30) as u64)
-}
-
-/// Muninn listens for receivers here. It used to dial a receiver that had
-/// to open a port for it; that put a firewall rule on every viewer's
-/// machine. The producer is the host that serves, so the producer listens.
-fn open_media_rudp_hub(
-    options: &Options,
-    media_profile: &MuninnRudpMediaProfile,
-    policy: &MediaSendPolicy,
-) -> Result<CultNetRudpServerHub> {
-    let socket = UdpSocket::bind(options.media_rudp_bind).with_context(|| {
-        format!(
-            "binding Muninn media RUDP listener at {}",
-            options.media_rudp_bind
-        )
-    })?;
-    configure_media_rudp_socket_buffers(&socket)
-        .context("configuring Muninn media RUDP socket buffers")?;
-    socket
-        .set_nonblocking(true)
-        .context("setting Muninn media RUDP listener nonblocking")?;
-    let hub = CultNetRudpServerHub::new(muninn_media_rudp_hub_options(
-        socket,
-        media_profile,
-        policy,
-    ))?;
-    eprintln!(
-        "Muninn media RUDP listening at {} for receivers dialling connection {:#x}.",
-        hub.local_addr()?,
-        MUNINN_MEDIA_RUDP_CONNECTION_ID
-    );
-    Ok(hub)
-}
-
-fn configure_media_rudp_socket_buffers(socket: &UdpSocket) -> Result<()> {
-    let socket = socket2::SockRef::from(socket);
-    socket
-        .set_send_buffer_size(MUNINN_RUDP_MEDIA_SOCKET_BUFFER_BYTES)
-        .context("setting Muninn media RUDP send buffer")?;
-    socket
-        .set_recv_buffer_size(MUNINN_RUDP_MEDIA_SOCKET_BUFFER_BYTES)
-        .context("setting Muninn media RUDP receive buffer")?;
-    Ok(())
-}
-
-/// One session per receiver carries both legs: video lossy under parity on
-/// the media channel, audio reliable on its own channel and given up on
-/// past the request's latency budget.
-fn muninn_media_rudp_hub_options(
-    socket: UdpSocket,
-    media_profile: &MuninnRudpMediaProfile,
-    policy: &MediaSendPolicy,
-) -> CultNetRudpServerHubOptions {
-    let mut options =
-        CultNetRudpServerHubOptions::new("muninn-media", socket, MUNINN_MEDIA_RUDP_CONNECTION_ID);
-    options.resend_delay_ms = media_profile.sender_resend_delay_ms;
-    options.max_fragment_bytes = Some(media_profile.max_fragment_bytes as u32);
-    options.media_delivery = Some(cultnet_rs::CultNetTransportDelivery::Unreliable);
-    options.media_reliable_expire_after_ms = Some(policy.latency_budget_ms());
-    options
-}
-
-fn video_frame_duration_ticks(options: &Options) -> Result<u32> {
-    if options.framerate == 0 {
-        return Err(anyhow!("framerate must be greater than zero"));
-    }
-    Ok((90_000_u32 / options.framerate).max(1))
-}
-
 fn publish_surface(
-    node: &mut cultmesh_rs::CultMeshNode,
-    options: &Options,
-    state: &str,
-    active_streams: &[String],
-) -> Result<()> {
-    let video_sources = video_source_catalog(options);
-    let audio_sources = audio_source_catalog(options);
-    let record = MuninnTelemetrySurfaceRecord {
-        surface_id: options.surface_id.clone(),
-        host_id: options.host_id.clone(),
-        state: state.to_string(),
-        available_sources: available_sources(options),
-        stream_affordances: vec![
-            "screen.capture.ddagrab".to_string(),
-            "audio.loopback.wasapi".to_string(),
-            "psmove.light.command".to_string(),
-            "psmove.controller.state".to_string(),
-            "quest.usb.access".to_string(),
-            "quest.input.openxr.witness".to_string(),
-            "quest.video.warp_corrected_input".to_string(),
-            "audio.input.enumeration.pending".to_string(),
-            "video.input.enumeration.pending".to_string(),
-        ],
-        active_streams: active_streams.to_vec(),
-        activation_authority: "muninn.activate.explicit-request".to_string(),
-        detail: if active_streams.is_empty() {
-            "Muninn is idle; no capture streams are consuming resources.".to_string()
-        } else {
-            "Muninn has explicit active stream requests.".to_string()
-        },
-        updated_at: timestamp()?,
-        primary_stream_id: options.stream_id.clone(),
-        primary_stream_label: format!("{} screen and loopback A/V", options.host_id),
-        command_rudp_target: String::new(),
-        media_target_host: options.target_host.clone(),
-        media_port: options.port,
-        media_packet_bytes: options.media_packet_bytes as u32,
-        rudp_video_bitrate_kbps: options.rudp_video_bitrate_kbps,
-        rudp_latency_budget_ms: options.rudp_latency_budget_ms,
-        video_source_ids: video_sources
-            .iter()
-            .map(|source| source.id.clone())
-            .collect(),
-        video_source_labels: video_sources
-            .iter()
-            .map(|source| source.label.clone())
-            .collect(),
-        audio_source_ids: audio_sources
-            .iter()
-            .map(|source| source.id.clone())
-            .collect(),
-        audio_source_labels: audio_sources
-            .iter()
-            .map(|source| source.label.clone())
-            .collect(),
-    };
-    node.put("latest", &record)?;
-    node.put(&record.surface_id, &record)?;
-    Ok(())
-}
-
-fn publish_runtime_boundary_records(
     node: &mut cultmesh_rs::CultMeshNode,
     options: &Options,
     state: &str,
     active_streams: &[String],
     live_move_sources: &[MoveStateSource],
 ) -> Result<()> {
-    let provider_id = muninn_provider_id(options);
-    let daemon_id = muninn_daemon_id(options);
     let updated_at = timestamp()?;
-    let available_sources = available_sources(options);
-    let command_boundary_key = format!("command-boundary:{daemon_id}");
-    let transport_profile_key = format!("transport-profile:{daemon_id}");
-    let store_path = options.store_path.display().to_string();
-    let log_root = options.log_root.display().to_string();
-    let stream_id = options.stream_id.clone();
-    let activation_store_path = options
-        .activation_store_path
-        .as_deref()
-        .unwrap_or(&options.store_path);
-    let activation_command = if options.target_host.trim().is_empty() {
-        None
-    } else {
-        let command = format!(
-            "muninn request-stream --store {} --activate-store {} --host {} --stream {} --target-host {} --port {} --media-transport {}",
-            store_path,
-            activation_store_path.display(),
-            options.host_id,
-            options.stream_id,
-            options.target_host,
-            options.port,
-            media_transport_cli(&options.media_transport)
-        );
-        Some(command)
+    let record = MuninnTelemetrySurfaceRecord {
+        surface_id: options.surface_id.clone(),
+        host_id: options.host_id.clone(),
+        state: state.to_string(),
+        available_sources: available_sources(options),
+        stream_affordances: vec![
+            "psmove.light.command".to_string(),
+            "psmove.controller.state".to_string(),
+            "quest.usb.access".to_string(),
+            "quest.input.openxr.witness".to_string(),
+            "quest.video.warp_corrected_input".to_string(),
+        ],
+        active_streams: active_streams.to_vec(),
+        activation_authority: "muninn.serve.telemetry".to_string(),
+        detail: "Muninn telemetry surface is live.".to_string(),
+        updated_at: updated_at.clone(),
+        primary_stream_id: String::new(),
+        primary_stream_label: String::new(),
+        command_rudp_target: String::new(),
+        media_target_host: String::new(),
+        media_port: 0,
+        media_packet_bytes: 0,
+        rudp_video_bitrate_kbps: 0,
+        rudp_latency_budget_ms: 0,
+        video_source_ids: Vec::new(),
+        video_source_labels: Vec::new(),
+        audio_source_ids: Vec::new(),
+        audio_source_labels: Vec::new(),
     };
-    let command_lowerings = activation_command
-        .as_ref()
-        .map(|command| json!([command]))
-        .unwrap_or_else(|| json!([]));
-    let current_transport = "daemon-owned-cultcache-telemetry-store";
-    let transport_state = "cultcache-provider-store-only";
+    node.put("latest", &record)?;
+    node.put(&record.surface_id, &record)?;
+    publish_odin_provider_advertisement(node, options, live_move_sources, &updated_at)?;
+    Ok(())
+}
+
+fn publish_odin_provider_advertisement(
+    node: &mut cultmesh_rs::CultMeshNode,
+    options: &Options,
+    live_move_sources: &[MoveStateSource],
+    updated_at: &str,
+) -> Result<()> {
+    let provider_id = muninn_provider_id(options);
     let hid_controller_endpoint = options.hid_controller_rudp_bind.map(|bind| {
         options
             .hid_controller_rudp_advertise
             .clone()
             .unwrap_or_else(|| bind.to_string())
     });
-    let provider_routes = vec![json!({
-        "transport": "cultcache-store",
-        "address": options.store_path.display().to_string()
-    })];
-    let hid_controller_devices_snake = live_move_sources
-        .iter()
-        .map(|source| {
-            json!({
-                "device_id": source.move_id,
-                "device_kind": hid_controller_kind_from_source(source),
-                "source_path": source.hidraw_path
-            })
-        })
-        .collect::<Vec<_>>();
     let hid_controller_devices_camel = live_move_sources
         .iter()
         .map(|source| {
-            json!({
+            serde_json::json!({
                 "deviceId": source.move_id,
                 "deviceKind": hid_controller_kind_from_source(source),
                 "sourcePath": source.hidraw_path
@@ -2568,37 +982,10 @@ fn publish_runtime_boundary_records(
         })
         .collect::<Vec<_>>();
     let input_stream_id = format!("muninn:{}:hid-controller-state", options.host_id);
-    let transport_input_streams = hid_controller_endpoint
-        .as_ref()
-        .map(|endpoint| {
-            let mut streams = vec![json!({
-                "stream_id": input_stream_id,
-                "schema": "muninn.hid_controller_state.v1",
-                "transport": CULTNET_RUDP_PROTOCOL_ID,
-                "address": endpoint,
-                "connection_id": MUNINN_HID_CONTROLLER_RUDP_CONNECTION_ID,
-                "channel_id": "latest",
-                "producer": "Muninn IO daemon",
-                "devices": hid_controller_devices_snake
-            })];
-            if let Some(stream_id) = options.move_evidence_stream_id.as_ref() {
-                streams.push(json!({
-                    "stream_id": stream_id,
-                    "schema": "mimir.muninn_move_evidence_stream_frame.v1",
-                    "transport": CULTNET_RUDP_PROTOCOL_ID,
-                    "address": endpoint,
-                    "connection_id": MUNINN_HID_CONTROLLER_RUDP_CONNECTION_ID,
-                    "channel_id": "move-evidence",
-                    "producer": "Muninn Move evidence runtime"
-                }));
-            }
-            json!(streams)
-        })
-        .unwrap_or_else(|| json!([]));
     let provider_input_streams = hid_controller_endpoint
         .as_ref()
         .map(|endpoint| {
-            let mut streams = vec![json!({
+            let mut streams = vec![serde_json::json!({
                 "streamId": input_stream_id,
                 "schema": "muninn.hid_controller_state.v1",
                 "transport": CULTNET_RUDP_PROTOCOL_ID,
@@ -2608,7 +995,7 @@ fn publish_runtime_boundary_records(
                 "devices": hid_controller_devices_camel
             })];
             if let Some(stream_id) = options.move_evidence_stream_id.as_ref() {
-                streams.push(json!({
+                streams.push(serde_json::json!({
                     "streamId": stream_id,
                     "schema": "mimir.muninn_move_evidence_stream_frame.v1",
                     "transport": CULTNET_RUDP_PROTOCOL_ID,
@@ -2617,15 +1004,15 @@ fn publish_runtime_boundary_records(
                     "channel": "move-evidence"
                 }));
             }
-            json!(streams)
+            serde_json::json!(streams)
         })
-        .unwrap_or_else(|| json!([]));
-    let mut provider_endpoints = vec![json!({
+        .unwrap_or_else(|| serde_json::json!([]));
+    let mut provider_endpoints = vec![serde_json::json!({
         "transport": "cultcache-store",
         "address": options.store_path.display().to_string()
     })];
     if let Some(endpoint) = hid_controller_endpoint.as_ref() {
-        provider_endpoints.push(json!({
+        provider_endpoints.push(serde_json::json!({
             "transport": CULTNET_RUDP_PROTOCOL_ID,
             "role": "muninn.hid_controller_state",
             "schema": "muninn.hid_controller_state.v1",
@@ -2634,7 +1021,7 @@ fn publish_runtime_boundary_records(
             "channel": "latest"
         }));
         if options.move_evidence_stream_id.is_some() {
-            provider_endpoints.push(json!({
+            provider_endpoints.push(serde_json::json!({
                 "transport": CULTNET_RUDP_PROTOCOL_ID,
                 "role": "muninn.move_evidence_stream",
                 "schema": "mimir.muninn_move_evidence_stream_frame.v1",
@@ -2644,112 +1031,12 @@ fn publish_runtime_boundary_records(
             }));
         }
     }
-    let media_profile = muninn_rudp_media_profile_for_options(options);
-    let command_boundary = MuninnCommandBoundaryCompatRecord {
-        value: json!({
-            "schema": "muninn.command_boundary.v1",
-            "boundary_id": command_boundary_key,
-            "daemon_id": daemon_id,
-            "provider_id": provider_id,
-            "service_id": provider_id,
-            "host_id": options.host_id,
-            "owner": "Muninn telemetry runtime",
-            "updated_at": updated_at,
-            "state_store": store_path,
-            "log_root": log_root,
-            "lifecycle_authority": "idunn-supervisor-command",
-            "commands": [
-                {
-                    "command": "muninn.capture_stream_command",
-                    "ingress": "cultmesh-document",
-                    "schema": "muninn.capture_stream_command.v1",
-                    "invocation": activation_command,
-                    "state": if activation_command.is_some() { "configured" } else { "missing-media-target" },
-                    "owns": [
-                        "explicit capture stream activation",
-                        "ffmpeg/loopback process launch",
-                        "active muninn.capture_stream receipts"
-                    ]
-                },
-                {
-                    "command": "muninn.move_light_command",
-                    "ingress": "cultmesh-document",
-                    "schema": "muninn.move_light_command.v1",
-                    "owns": [
-                        "PS Move light pulses for attached local controllers"
-                    ]
-                },
-                {
-                    "command": "muninn.set-move-hue-program",
-                    "ingress": "cultmesh-document",
-                    "schema": MUNINN_MOVE_HUE_PROGRAM_SCHEMA,
-                    "record_key": move_hue_program_key(&options.host_id),
-                    "owns": [
-                        "live Move hue mode",
-                        "cycle duration",
-                        "deterministic update order",
-                        "hold timestamp"
-                    ]
-                }
-            ],
-            "forbidden_authority": "Task Scheduler, HTTP probes, OBS consumers, and one-shot health commands do not own Muninn telemetry truth or stream activation state.",
-        }),
-    };
-    let transport_profile = MuninnTransportProfileCompatRecord {
-        value: json!({
-            "schema": "muninn.transport_profile.v1",
-            "profile_id": transport_profile_key,
-            "daemon_id": daemon_id,
-            "provider_id": provider_id,
-            "host_id": options.host_id,
-            "target_transport": CULTNET_RUDP_PROTOCOL_ID,
-            "current_transport": current_transport,
-            "state": transport_state,
-            "health_contract": serde_json::Value::Null,
-            "provider_advertisement_schema": "gamecult.eve.provider_advertisement.v1",
-            "command_boundary_schema": "muninn.command_boundary.v1",
-            "telemetry_surface_schema": "muninn.telemetry_surface.v1",
-            "media_profile": {
-                "profile_id": media_profile.profile_id,
-                "owner": "Muninn capture runtime",
-                "strategy": "hardware-codec-owned-prediction-over-fixed-budget-rudp",
-                "visual_prediction_owner": "NVENC H.264 inter-frame prediction",
-                "transport_owner": "CultNet RUDP media channel",
-                "codec": media_profile.video_codec,
-                "encoder": media_profile.video_encoder,
-                "encoder_preset": media_profile.video_preset,
-                "encoder_tune": media_profile.video_tune,
-                "video_bitrate_kbps": media_profile.video_bitrate_kbps,
-                "video_bitrate": muninn_rudp_video_bitrate_arg(&media_profile),
-                "video_maxrate": muninn_rudp_video_bitrate_arg(&media_profile),
-                "video_bufsize": muninn_rudp_video_vbv_buffer_arg(options, &media_profile),
-                "video_low_delay_key_frame_scale": MUNINN_RUDP_MEDIA_LOW_DELAY_KEY_FRAME_SCALE,
-                "media_packet_bytes": media_profile.media_packet_bytes,
-                "max_fragment_bytes": media_profile.max_fragment_bytes,
-                "video_b_frames": media_profile.video_b_frames,
-                "video_gop_frames": muninn_rudp_video_gop_frames(options),
-                "video_rate_control": "cbr",
-                "video_rc_lookahead": media_profile.video_rc_lookahead,
-                "sender_resend_delay_ms": media_profile.sender_resend_delay_ms,
-                "latency_budget_ms": options.rudp_latency_budget_ms,
-                "receiver_gap_wait_ms": media_profile.receiver_gap_wait_ms,
-                "late_media_policy": "drop expired queued media; do not repair frames outside the latency budget",
-                "recovery": "fixed quarter-second IDR budget with receiver feedback pressure telemetry"
-            },
-            "input_streams": transport_input_streams,
-            "debug_lowerings": [],
-            "command_lowerings": command_lowerings,
-            "cut_line": "Muninn's telemetry store owns provider advertisement, command boundary, transport profile, telemetry surface, and daemon health state. Local CLI activation is a command lowering; health is published by the serve process over CultNet/RUDP.",
-            "updated_at": updated_at,
-        }),
-    };
     let provider_advertisement = EveProviderAdvertisementRecord {
-        value: json!({
-            "schema": "gamecult.eve.provider_advertisement.v1",
+        value: serde_json::json!({
+            "schema": EVE_PROVIDER_ADVERTISEMENT_SCHEMA,
             "providerId": provider_id,
-            "daemonId": daemon_id,
-            "title": muninn_provider_title(options),
-            "description": muninn_provider_description(options),
+            "daemonId": muninn_daemon_id(options),
+            "title": format!("Muninn {} Telemetry", title_case_host(&options.host_id)),
             "canonicalService": "asgard.muninn",
             "locatedService": format!("asgard.{}.muninn", options.host_id),
             "verseId": format!("{}.local", options.host_id),
@@ -2757,25 +1044,18 @@ fn publish_runtime_boundary_records(
             "status": "active",
             "mode": "daemon-live",
             "updatedAt": updated_at,
-            "stateStore": store_path,
+            "stateStore": options.store_path.display().to_string(),
             "surfaceId": options.surface_id,
-            "streamId": stream_id,
-            "surfaceState": state,
-            "availableSources": available_sources,
-            "activeStreams": active_streams,
             "capabilities": muninn_capabilities(options),
             "endpoints": provider_endpoints,
             "inputStreams": provider_input_streams,
-            "routes": provider_routes,
-            "commandSurface": {
-                "commandBoundaryId": command_boundary_key,
-                "transportProfileId": transport_profile_key
-            }
+            "routes": [{
+                "transport": "cultcache-store",
+                "address": options.store_path.display().to_string()
+            }]
         }),
     };
     node.put(&provider_id, &provider_advertisement)?;
-    node.put(&command_boundary_key, &command_boundary)?;
-    node.put(&transport_profile_key, &transport_profile)?;
     Ok(())
 }
 
@@ -2845,24 +1125,6 @@ fn muninn_daemon_id(options: &Options) -> String {
     }
 }
 
-fn muninn_provider_title(options: &Options) -> String {
-    format!("Muninn {} Telemetry", title_case_host(&options.host_id))
-}
-
-fn muninn_provider_description(options: &Options) -> String {
-    let mut detail = format!(
-        "Muninn telemetry runtime on {} publishing local capture affordances and typed telemetry state.",
-        title_case_host(&options.host_id)
-    );
-    if options.quest_adb {
-        detail.push_str(" Quest USB access is enabled on this body.");
-    }
-    if !options.move_state_sources.is_empty() {
-        detail.push_str(" Move HID/controller evidence is enabled on this body.");
-    }
-    detail
-}
-
 fn title_case_host(host_id: &str) -> String {
     let mut chars = host_id.chars();
     match chars.next() {
@@ -2872,18 +1134,11 @@ fn title_case_host(host_id: &str) -> String {
 }
 
 fn muninn_capabilities(options: &Options) -> Vec<String> {
-    let mut capabilities = vec![
-        "screen.capture.ddagrab".to_string(),
-        "audio.loopback.wasapi".to_string(),
-        "muninn.telemetry_surface".to_string(),
-        "muninn.capture_stream".to_string(),
-        "muninn.command_boundary".to_string(),
-        "muninn.transport_profile".to_string(),
-    ];
+    let mut capabilities = vec!["muninn.telemetry_surface".to_string()];
     if options.quest_adb {
         capabilities.push("quest.usb.access".to_string());
     }
-    if !options.move_state_sources.is_empty() {
+    if !options.move_state_sources.is_empty() || options.hid_controller_rudp_bind.is_some() {
         capabilities.push("psmove.controller.state".to_string());
         capabilities.push("muninn.move_evidence_stream".to_string());
     }
@@ -2891,15 +1146,13 @@ fn muninn_capabilities(options: &Options) -> Vec<String> {
 }
 
 fn available_sources(options: &Options) -> Vec<String> {
-    let mut sources = vec![
-        format!("screen:ddagrab:output_idx={}", options.ddagrab_output_index),
-        format!(
-            "audio-loopback:wasapi:{}:{}ch@{}",
-            options.audio_device, options.audio_channels, options.audio_sample_rate
-        ),
-        "sensor:microphone:enumeration-pending".to_string(),
-        "sensor:camera:enumeration-pending".to_string(),
-    ];
+    let mut sources = Vec::new();
+    for source in &options.move_state_sources {
+        sources.push(format!("psmove:state:{}", source.move_id));
+    }
+    for camera in &options.move_marker_camera_sources {
+        sources.push(format!("psmove:camera:{}", camera.camera_id));
+    }
     if options.quest_adb {
         sources.push(format!(
             "sensor:quest:adb:{}",
@@ -2912,153 +1165,6 @@ fn available_sources(options: &Options) -> Vec<String> {
         sources.push("sensor:quest:adb:activation-required".to_string());
     }
     sources
-}
-
-fn publish_stream(
-    node: &mut cultmesh_rs::CultMeshNode,
-    options: &Options,
-    plan: &MuxPlan,
-    state: &str,
-    supervisor_pid: u32,
-    mux_pid: Option<u32>,
-    restart_count: u32,
-    detail: &str,
-) -> Result<()> {
-    let record = MuninnCaptureStreamRecord {
-        stream_id: options.stream_id.clone(),
-        host_id: options.host_id.clone(),
-        state: state.to_string(),
-        video_source: if options.capture_video {
-            format!(
-                "ddagrab:output_idx={}:{}x{}@{}",
-                options.ddagrab_output_index, options.width, options.height, options.framerate
-            )
-        } else {
-            "disabled".to_string()
-        },
-        audio_source: if options.capture_audio {
-            format!(
-                "wasapi-loopback:{}:{}ch@{}",
-                options.audio_device, options.audio_channels, options.audio_sample_rate
-            )
-        } else {
-            "disabled".to_string()
-        },
-        transport: media_transport_id(&options.media_transport).to_string(),
-        targets: plan.targets.clone(),
-        command_witness: plan.command_file.display().to_string(),
-        supervisor_pid: Some(supervisor_pid),
-        mux_pid,
-        restart_count,
-        detail: detail.to_string(),
-        updated_at: timestamp()?,
-    };
-    node.put("latest-stream", &record)?;
-    node.put(&record.stream_id, &record)?;
-    Ok(())
-}
-
-fn publish_obs_catalog_idle(node: &mut cultmesh_rs::CultMeshNode, options: &Options) -> Result<()> {
-    let mut stream_ids = vec![options.stream_id.clone()];
-    let mut labels = vec![format!("{} screen and loopback A/V", options.host_id)];
-    let mut urls = vec![String::new()];
-    let mut states = vec!["activation-required".to_string()];
-    for source in available_sources(options) {
-        stream_ids.push(format!("{}:{}", options.surface_id, source));
-        labels.push(source);
-        urls.push(String::new());
-        states.push("affordance".to_string());
-    }
-    publish_obs_catalog(node, options, stream_ids, labels, urls, states)
-}
-
-fn publish_obs_catalog(
-    node: &mut cultmesh_rs::CultMeshNode,
-    options: &Options,
-    stream_ids: Vec<String>,
-    labels: Vec<String>,
-    urls: Vec<String>,
-    states: Vec<String>,
-) -> Result<()> {
-    let video_sources = video_source_catalog(options);
-    let audio_sources = audio_source_catalog(options);
-    let streaming = states
-        .iter()
-        .any(|state| state == "running" || state == "streaming");
-    let record = MuninnObsStreamCatalogRecord {
-        catalog_id: "muninn.obs.streams".to_string(),
-        host_id: options.host_id.clone(),
-        stream_ids,
-        labels,
-        urls,
-        states,
-        updated_at: timestamp()?,
-        command_rudp_target: String::new(),
-        media_target_host: options.target_host.clone(),
-        media_port: options.port,
-        media_packet_bytes: options.media_packet_bytes as u32,
-        rudp_video_bitrate_kbps: options.rudp_video_bitrate_kbps,
-        rudp_latency_budget_ms: options.rudp_latency_budget_ms,
-        video_source_ids: video_sources
-            .iter()
-            .map(|source| source.id.clone())
-            .collect(),
-        video_source_labels: video_sources
-            .iter()
-            .map(|source| source.label.clone())
-            .collect(),
-        audio_source_ids: audio_sources
-            .iter()
-            .map(|source| source.id.clone())
-            .collect(),
-        audio_source_labels: audio_sources
-            .iter()
-            .map(|source| source.label.clone())
-            .collect(),
-    };
-    node.put("obs", &record)?;
-    match media_stream_advertisement(options, streaming) {
-        Ok(advertisement) => {
-            node.put(&advertisement.stream_id, &advertisement)?;
-            if let Some(target) = resolve_odin_cultmesh_uri(options)
-                && let Err(error) = node.publish_document_to_rudp_catalog(
-                    &advertisement.stream_id,
-                    &advertisement,
-                    CultMeshRudpDocumentPublishOptions {
-                        target,
-                        runtime_id: muninn_daemon_id(options),
-                        source_role: Some("media-stream-producer".to_string()),
-                        tags: vec!["gamecult.media-stream-advertisement".to_string()],
-                        ..CultMeshRudpDocumentPublishOptions::default()
-                    },
-                )
-            {
-                eprintln!(
-                    "Muninn could not publish its media stream advertisement to Odin: {error:#}"
-                );
-            }
-        }
-        Err(error) => eprintln!("Muninn is not advertising its media stream: {error:#}"),
-    }
-    if let Some(target) = resolve_odin_cultmesh_uri(options)
-        && let Err(error) = node.publish_document_to_rudp_catalog(
-            "obs",
-            &record,
-            CultMeshRudpDocumentPublishOptions {
-                target,
-                runtime_id: muninn_daemon_id(options),
-                source_role: Some("muninn.obs-catalog-provider".to_string()),
-                tags: vec![
-                    "obs-discovery".to_string(),
-                    "odin-verse-discovery".to_string(),
-                ],
-                ..CultMeshRudpDocumentPublishOptions::default()
-            },
-        )
-    {
-        eprintln!("Muninn could not publish OBS catalog to Odin: {error:#}");
-    }
-    Ok(())
 }
 
 fn create_move_evidence_stream(options: &Options) -> Result<Option<ActiveMoveEvidenceStream>> {
@@ -4964,6 +3070,7 @@ struct ActiveHidControllerRudpSource {
     sequence: u64,
     joystick_axes: [i16; 16],
     joystick_buttons: [bool; 32],
+    #[cfg(windows)]
     latest_report: Option<LatestHidReport>,
     last_emitted_axes: Option<Vec<f32>>,
     last_emitted_buttons: Option<Vec<String>>,
@@ -4977,11 +3084,12 @@ fn active_hid_controller_rudp_source(source: MoveStateSource) -> ActiveHidContro
     ActiveHidControllerRudpSource {
         #[cfg(windows)]
         report_rx: start_windows_hid_report_reader_if_supported(&source.hidraw_path),
+        #[cfg(windows)]
+        latest_report: None,
         source,
         sequence: 0,
         joystick_axes: [0; 16],
         joystick_buttons: [false; 32],
-        latest_report: None,
         last_emitted_axes: None,
         last_emitted_buttons: None,
         last_emitted_at: None,
@@ -5002,6 +3110,7 @@ fn sync_hid_controller_rudp_sources(
     }
 }
 
+#[cfg(windows)]
 #[derive(Clone, Debug)]
 struct LatestHidReport {
     bytes: Vec<u8>,
@@ -5012,6 +3121,7 @@ struct LatestHidReport {
 const HID_CONTROLLER_RUDP_HEARTBEAT_AFTER: Duration = Duration::from_millis(50);
 const HID_CONTROLLER_RUDP_AXIS_EPSILON: f32 = 0.01;
 const HID_CONTROLLER_RUDP_MAX_FRAGMENT_BYTES: u32 = 1_200;
+#[cfg(windows)]
 const HID_CONTROLLER_RUDP_MAX_REPORT_DRAIN: usize = 256;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -5057,7 +3167,13 @@ fn run_hid_controller_rudp_ingress(
     counters: Option<Arc<MoveEvidenceTransportCounters>>,
 ) -> Result<()> {
     let local_addr = socket.local_addr()?;
-    println!("Muninn HID controller RUDP stream listening at {local_addr}.");
+    if let Some(advertise) = options.hid_controller_rudp_advertise.as_deref() {
+        println!(
+            "Muninn HID controller RUDP stream listening at {local_addr} (advertised as {advertise})."
+        );
+    } else {
+        println!("Muninn HID controller RUDP stream listening at {local_addr}.");
+    }
     let mut transport =
         CultNetRudpSocketTransportConnection::new(CultNetRudpSocketTransportOptions {
             media_delivery: None,
@@ -5427,6 +3543,7 @@ fn emit_hid_controller_record_if_due(
     Some(record)
 }
 
+#[cfg(windows)]
 fn hid_controller_stream_heartbeat_due(active: &ActiveHidControllerRudpSource) -> bool {
     active
         .last_emitted_at
@@ -6345,11 +4462,13 @@ fn push_unique_light_target(
     }
 }
 
+#[cfg(test)]
 fn default_move_color_for_identity(identity: &str) -> (u8, u8, u8) {
     let hue = (stable_u64_hash(identity) % 360) as f64;
     hsv_to_rgb(hue, 0.82, 1.0)
 }
 
+#[cfg(test)]
 fn golden_move_color_for_roster(identity: &str, roster: &[String]) -> (u8, u8, u8) {
     const GOLDEN_RATIO_CONJUGATE: f64 = 0.618_033_988_749_894_9;
     let Some(index) = roster.iter().position(|candidate| candidate == identity) else {
@@ -6359,6 +4478,7 @@ fn golden_move_color_for_roster(identity: &str, roster: &[String]) -> (u8, u8, u
     hsv_to_rgb(hue, 1.0, 1.0)
 }
 
+#[cfg(test)]
 fn scheduled_golden_move_color(
     identity: &str,
     roster: &[String],
@@ -8383,43 +6503,6 @@ fn request_move_light(options: Options) -> Result<()> {
     Ok(())
 }
 
-fn request_capture_stream(options: Options) -> Result<()> {
-    require_media_target_uri(&options)?;
-    let command = build_capture_stream_command(&options)?;
-    publish_capture_command_to_odin(&options, &command)?;
-    println!(
-        "Published Muninn capture stream command {} {} {} for {} through Odin/CultMesh.",
-        command.command_id, command.action, command.stream_id, command.host_id
-    );
-    Ok(())
-}
-
-fn publish_capture_command_to_odin(
-    options: &Options,
-    command: &MuninnCaptureStreamCommandRecord,
-) -> Result<()> {
-    let Some(target) = resolve_odin_cultmesh_uri(options) else {
-        return Err(anyhow!(
-            "muninn request-stream requires --odin-cultmesh-uri; direct activation-store writes and raw RUDP command targets have been removed"
-        ));
-    };
-    let node = open_node(options, "muninn-capture-command-odin-publisher")?;
-    node.publish_document_to_rudp_catalog(
-        &latest_capture_stream_command_key(&command.host_id, &command.stream_id),
-        command,
-        CultMeshRudpDocumentPublishOptions {
-            target,
-            runtime_id: "muninn-request-stream".to_string(),
-            source_role: Some("capture-command-publisher".to_string()),
-            tags: vec![
-                "odin-cultmesh-command-route".to_string(),
-                "muninn.capture-stream".to_string(),
-            ],
-            ..CultMeshRudpDocumentPublishOptions::default()
-        },
-    )
-}
-
 fn move_light_status(options: Options) -> Result<()> {
     let node = open_node(&options, "muninn-move-light-status")?;
     let mut commands = node.cache().get_all::<MuninnMoveLightCommandRecord>()?;
@@ -8510,79 +6593,6 @@ fn move_hue_program_status(options: Options) -> Result<()> {
         program.requested_by,
         program.updated_at
     );
-    Ok(())
-}
-
-fn capture_stream_status(options: Options) -> Result<()> {
-    let mut status_options = options.clone();
-    if let Some(activation_store_path) = status_options.activation_store_path.as_ref() {
-        status_options.store_path = activation_store_path.clone();
-    }
-    let node = open_node(&status_options, "muninn-capture-stream-status")?;
-    let mut commands = node.cache().get_all::<MuninnCaptureStreamCommandRecord>()?;
-    commands.retain(|command| command.host_id == status_options.host_id);
-    if let Some(command_id) = status_options.command_id.as_deref() {
-        commands.retain(|command| command.command_id == command_id);
-    }
-    if status_options.stream_filter_explicit && !status_options.stream_id.trim().is_empty() {
-        commands.retain(|command| command.stream_id == status_options.stream_id);
-    }
-    commands.sort_by(|left, right| {
-        left.stream_id
-            .cmp(&right.stream_id)
-            .then(left.command_id.cmp(&right.command_id))
-    });
-
-    if commands.is_empty() {
-        println!(
-            "No Muninn capture stream commands found for host {}{}{}.",
-            status_options.host_id,
-            if !status_options.stream_filter_explicit || status_options.stream_id.trim().is_empty()
-            {
-                ""
-            } else {
-                " stream "
-            },
-            if !status_options.stream_filter_explicit || status_options.stream_id.trim().is_empty()
-            {
-                ""
-            } else {
-                status_options.stream_id.as_str()
-            }
-        );
-        return Ok(());
-    }
-
-    for command in commands {
-        let target_display = if command.action == "start" {
-            format!("{}:{}", command.target_host, command.port)
-        } else {
-            "n/a".to_string()
-        };
-        let video_source_display = if command.action == "start" {
-            command_video_source_id(&command).to_string()
-        } else {
-            "n/a".to_string()
-        };
-        let audio_source_display = if command.action == "start" {
-            command_audio_source_id(&command).to_string()
-        } else {
-            "n/a".to_string()
-        };
-        println!(
-            "{} host={} stream={} action={} state={} target={} video_source={} audio_source={} detail={} updated={}",
-            command.command_id,
-            command.host_id,
-            command.stream_id,
-            command.action,
-            command.state,
-            target_display,
-            video_source_display,
-            audio_source_display,
-            command.detail,
-            command.updated_at
-        );
-    }
     Ok(())
 }
 
@@ -8840,429 +6850,43 @@ fn build_move_light_command(options: &Options) -> Result<MuninnMoveLightCommandR
     })
 }
 
-fn build_capture_stream_command(options: &Options) -> Result<MuninnCaptureStreamCommandRecord> {
-    require_media_target_uri(options)?;
-    if options.stream_action != "start" && options.stream_action != "stop" {
-        return Err(anyhow!("--stream-action must be start or stop"));
-    }
-    let now = timestamp()?;
-    let command_id = options.command_id.clone().unwrap_or_else(|| {
-        format!(
-            "{}:{}:capture-stream:{}:{}",
-            options.host_id, options.stream_id, options.stream_action, now
-        )
-    });
-    Ok(MuninnCaptureStreamCommandRecord {
-        command_id,
-        host_id: options.host_id.clone(),
-        stream_id: options.stream_id.clone(),
-        state: "pending".to_string(),
-        action: options.stream_action.clone(),
-        target_host: options.target_host.clone(),
-        port: options.port,
-        obs_target_host: None,
-        obs_port: 0,
-        media_transport: media_transport_cli(&options.media_transport).to_string(),
-        media_packet_bytes: options.media_packet_bytes as u32,
-        requested_by: "muninn.request-stream".to_string(),
-        detail: "operator requested a daemon-owned capture stream lifecycle change".to_string(),
-        updated_at: now,
-        rudp_video_bitrate_kbps: options.rudp_video_bitrate_kbps,
-        rudp_latency_budget_ms: options.rudp_latency_budget_ms,
-        video_source_id: video_source_id_for_options(options),
-        audio_source_id: audio_source_id_for_options(options),
-    })
-}
-
-fn build_mux_plan(options: &Options, timestamp: String) -> MuxPlan {
-    let command_file = options.log_root.join(format!("muninn-{timestamp}.ps1"));
-    let loopback_stderr = options
-        .log_root
-        .join(format!("muninn-{timestamp}.loopback.err.log"));
-    let ffmpeg_stderr = options
-        .log_root
-        .join(format!("muninn-{timestamp}.ffmpeg.err.log"));
-    let targets = build_targets(options);
-    let loopback_args = loopback_args(options);
-    let ffmpeg_args = ffmpeg_args(options);
-    let loopback_args_literal = powershell_array_literal(&loopback_args);
-    let ffmpeg_args_literal = powershell_array_literal(&ffmpeg_args);
-    let command_line = format!(
-        "powershell.exe {} | {} {}",
-        loopback_args
-            .iter()
-            .map(|arg| quote_powershell(arg))
-            .collect::<Vec<_>>()
-            .join(" "),
-        options.ffmpeg_path,
-        ffmpeg_args
-            .iter()
-            .map(|arg| quote_powershell(arg))
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
-    let command_script = format!(
-        concat!(
-            "$ErrorActionPreference = 'Stop'\r\n",
-            "$ProgressPreference = 'SilentlyContinue'\r\n",
-            "$loopbackArgs = {0}\r\n",
-            "$ffmpegArgs = {1}\r\n",
-            "$loopbackErrorPath = {2}\r\n",
-            "$ffmpegErrorPath = {3}\r\n",
-            "function Quote-NativeArgument([string] $Value) {{\r\n",
-            "  if ([string]::IsNullOrEmpty($Value)) {{ return '\"\"' }}\r\n",
-            "  if ($Value -match '[\\s\"]') {{ return '\"' + $Value.Replace('\"', '\\\"') + '\"' }}\r\n",
-            "  return $Value\r\n",
-            "}}\r\n",
-            "function Start-RedirectTask([System.IO.StreamReader] $Reader, [string] $Path) {{\r\n",
-            "  return [System.Threading.Tasks.Task]::Run([Action]{{\r\n",
-            "    $writer = [System.IO.StreamWriter]::new($Path, $false, [System.Text.Encoding]::ASCII)\r\n",
-            "    try {{\r\n",
-            "      while (($line = $Reader.ReadLine()) -ne $null) {{ $writer.WriteLine($line); $writer.Flush() }}\r\n",
-            "    }} finally {{ $writer.Dispose() }}\r\n",
-            "  }})\r\n",
-            "}}\r\n",
-            "$loopbackInfo = [System.Diagnostics.ProcessStartInfo]::new()\r\n",
-            "$loopbackInfo.FileName = 'powershell.exe'\r\n",
-            "$loopbackInfo.UseShellExecute = $false\r\n",
-            "$loopbackInfo.RedirectStandardOutput = $true\r\n",
-            "$loopbackInfo.RedirectStandardError = $true\r\n",
-            "$loopbackInfo.CreateNoWindow = $true\r\n",
-            "$loopbackInfo.Arguments = ($loopbackArgs | ForEach-Object {{ Quote-NativeArgument $_ }}) -join ' '\r\n",
-            "$ffmpegInfo = [System.Diagnostics.ProcessStartInfo]::new()\r\n",
-            "$ffmpegInfo.FileName = {4}\r\n",
-            "$ffmpegInfo.UseShellExecute = $false\r\n",
-            "$ffmpegInfo.RedirectStandardInput = $true\r\n",
-            "$ffmpegInfo.RedirectStandardError = $true\r\n",
-            "$ffmpegInfo.CreateNoWindow = $true\r\n",
-            "$ffmpegInfo.Arguments = ($ffmpegArgs | ForEach-Object {{ Quote-NativeArgument $_ }}) -join ' '\r\n",
-            "$loopback = [System.Diagnostics.Process]::Start($loopbackInfo)\r\n",
-            "$ffmpeg = [System.Diagnostics.Process]::Start($ffmpegInfo)\r\n",
-            "$loopbackErrTask = Start-RedirectTask $loopback.StandardError $loopbackErrorPath\r\n",
-            "$ffmpegErrTask = Start-RedirectTask $ffmpeg.StandardError $ffmpegErrorPath\r\n",
-            "$buffer = [byte[]]::new(65536)\r\n",
-            "try {{\r\n",
-            "  while (($read = $loopback.StandardOutput.BaseStream.Read($buffer, 0, $buffer.Length)) -gt 0) {{\r\n",
-            "    $ffmpeg.StandardInput.BaseStream.Write($buffer, 0, $read)\r\n",
-            "    $ffmpeg.StandardInput.BaseStream.Flush()\r\n",
-            "  }}\r\n",
-            "  $ffmpeg.StandardInput.Close()\r\n",
-            "  $ffmpeg.WaitForExit()\r\n",
-            "  $loopback.WaitForExit()\r\n",
-            "  [System.Threading.Tasks.Task]::WaitAll(@($loopbackErrTask, $ffmpegErrTask))\r\n",
-            "  if ($ffmpeg.ExitCode -ne 0) {{ throw ('ffmpeg exited with code ' + $ffmpeg.ExitCode) }}\r\n",
-            "  if ($loopback.ExitCode -ne 0) {{ throw ('loopback exited with code ' + $loopback.ExitCode) }}\r\n",
-            "}} finally {{\r\n",
-            "  if (-not $ffmpeg.HasExited) {{ $ffmpeg.Kill() }}\r\n",
-            "  if (-not $loopback.HasExited) {{ $loopback.Kill() }}\r\n",
-            "}}\r\n"
-        ),
-        loopback_args_literal,
-        ffmpeg_args_literal,
-        quote_powershell(&loopback_stderr.display().to_string()),
-        quote_powershell(&ffmpeg_stderr.display().to_string()),
-        quote_powershell(&options.ffmpeg_path)
-    );
-
-    MuxPlan {
-        command_line,
-        command_script,
-        command_file,
-        targets,
-    }
-}
-
-fn require_media_target_uri(options: &Options) -> Result<()> {
-    if options.target_host.trim().is_empty() {
-        return Err(anyhow!(
-            "--target-host is required for Muninn media activation; provide an Odin/CultMesh media target URI"
-        ));
-    }
-    if !options.target_host.starts_with("cultmesh://") {
-        return Err(anyhow!(
-            "Muninn media activation requires a cultmesh:// target URI resolved through Odin; raw hosts, IPs, and ports are not accepted"
-        ));
-    }
-    Ok(())
-}
-
-fn build_targets(options: &Options) -> Vec<String> {
-    vec![rudp_endpoint_for_options(options)]
-}
-
-fn rudp_endpoint_for_options(options: &Options) -> String {
-    format!("{}#{}", options.target_host, options.stream_id)
-}
-
-fn muninn_rudp_media_profile() -> MuninnRudpMediaProfile {
-    muninn_rudp_media_profile_for_bitrate(MUNINN_RUDP_MEDIA_VIDEO_BITRATE_KBPS)
-}
-
-fn muninn_rudp_media_profile_for_options(options: &Options) -> MuninnRudpMediaProfile {
-    muninn_rudp_media_profile_for_bitrate(options.rudp_video_bitrate_kbps)
-}
-
-/// Encoder and wire shape. It carries no deadline: the request's latency
-/// budget reaches the sender only through `MediaSendPolicy`.
-fn muninn_rudp_media_profile_for_bitrate(video_bitrate_kbps: u32) -> MuninnRudpMediaProfile {
-    MuninnRudpMediaProfile {
-        profile_id: MUNINN_RUDP_MEDIA_PROFILE_ID,
-        video_codec: "h264",
-        video_encoder: "h264_nvenc",
-        video_preset: "p5",
-        video_tune: "ull",
-        video_bitrate_kbps: video_bitrate_kbps.max(1),
-        media_packet_bytes: MUNINN_RUDP_MEDIA_PACKET_BYTES,
-        max_fragment_bytes: MUNINN_RUDP_MEDIA_MAX_FRAGMENT_BYTES,
-        video_b_frames: 0,
-        video_rc_lookahead: 0,
-        sender_resend_delay_ms: MUNINN_RUDP_MEDIA_RESEND_DELAY_MS,
-        receiver_gap_wait_ms: MUNINN_RUDP_MEDIA_RECEIVER_GAP_WAIT_MS,
-    }
-}
-
-fn muninn_rudp_video_bitrate_arg(profile: &MuninnRudpMediaProfile) -> String {
-    format!("{}k", profile.video_bitrate_kbps)
-}
-
-fn muninn_rudp_video_vbv_buffer_arg(options: &Options, profile: &MuninnRudpMediaProfile) -> String {
-    let framerate = options.framerate.max(1);
-    let frame_budget_kbits = profile.video_bitrate_kbps.div_ceil(framerate).max(1);
-    let burst_budget_kbits = frame_budget_kbits
-        .saturating_mul(MUNINN_RUDP_MEDIA_VBV_FRAME_BUDGETS)
-        .max(frame_budget_kbits);
-    format!("{burst_budget_kbits}k")
-}
-
-fn muninn_rudp_video_gop_frames(options: &Options) -> u32 {
-    (options.framerate.max(1).div_ceil(4)).max(1)
-}
-
-fn loopback_args(options: &Options) -> Vec<String> {
-    let audio_source = audio_source_spec_for_options(options);
-    vec![
-        "-NoProfile".to_string(),
-        "-ExecutionPolicy".to_string(),
-        "Bypass".to_string(),
-        "-File".to_string(),
-        options.loopback_script.display().to_string(),
-        "-Output".to_string(),
-        "stdout".to_string(),
-        "-SampleRate".to_string(),
-        options.audio_sample_rate.to_string(),
-        "-Channels".to_string(),
-        options.audio_channels.to_string(),
-        "-Device".to_string(),
-        audio_source.device,
-        "-DataFlow".to_string(),
-        match audio_source.kind {
-            AudioSourceKind::Loopback => "Render".to_string(),
-            AudioSourceKind::Input => "Capture".to_string(),
-        },
-    ]
-    .into_iter()
-    .chain(match audio_source.kind {
-        AudioSourceKind::Loopback => vec!["-Loopback".to_string()],
-        AudioSourceKind::Input => Vec::new(),
-    })
-    .collect()
-}
-
-fn rudp_video_ffmpeg_args(options: &Options) -> Vec<String> {
-    let profile = muninn_rudp_media_profile_for_options(options);
-    vec![
-        "-hide_banner".to_string(),
-        "-loglevel".to_string(),
-        "warning".to_string(),
-        "-fflags".to_string(),
-        "nobuffer".to_string(),
-        "-flags".to_string(),
-        "low_delay".to_string(),
-        "-thread_queue_size".to_string(),
-        "256".to_string(),
-        "-f".to_string(),
-        "lavfi".to_string(),
-        "-i".to_string(),
-        format!(
-            "ddagrab=framerate={}:output_idx={}:draw_mouse=1",
-            options.framerate, options.ddagrab_output_index
-        ),
-        "-map".to_string(),
-        "0:v:0".to_string(),
-        "-an".to_string(),
-        "-c:v".to_string(),
-        profile.video_encoder.to_string(),
-        "-preset".to_string(),
-        profile.video_preset.to_string(),
-        "-tune".to_string(),
-        profile.video_tune.to_string(),
-        "-zerolatency".to_string(),
-        "1".to_string(),
-        "-bf".to_string(),
-        profile.video_b_frames.to_string(),
-        "-delay".to_string(),
-        "0".to_string(),
-        "-rc".to_string(),
-        "cbr".to_string(),
-        "-rc-lookahead".to_string(),
-        profile.video_rc_lookahead.to_string(),
-        "-multipass".to_string(),
-        "disabled".to_string(),
-        "-strict_gop".to_string(),
-        "1".to_string(),
-        "-ldkfs".to_string(),
-        MUNINN_RUDP_MEDIA_LOW_DELAY_KEY_FRAME_SCALE.to_string(),
-        "-spatial_aq".to_string(),
-        "1".to_string(),
-        "-temporal_aq".to_string(),
-        "1".to_string(),
-        "-aq-strength".to_string(),
-        "8".to_string(),
-        "-nonref_p".to_string(),
-        "1".to_string(),
-        "-b_ref_mode".to_string(),
-        "disabled".to_string(),
-        "-dpb_size".to_string(),
-        MUNINN_RUDP_MEDIA_VIDEO_DPB_SIZE.to_string(),
-        "-b:v".to_string(),
-        muninn_rudp_video_bitrate_arg(&profile),
-        "-maxrate".to_string(),
-        muninn_rudp_video_bitrate_arg(&profile),
-        "-bufsize".to_string(),
-        muninn_rudp_video_vbv_buffer_arg(options, &profile),
-        "-g".to_string(),
-        muninn_rudp_video_gop_frames(options).to_string(),
-        "-keyint_min".to_string(),
-        muninn_rudp_video_gop_frames(options).to_string(),
-        "-forced-idr".to_string(),
-        "1".to_string(),
-        "-aud".to_string(),
-        "1".to_string(),
-        "-fps_mode".to_string(),
-        "cfr".to_string(),
-        "-r".to_string(),
-        options.framerate.max(1).to_string(),
-        "-f".to_string(),
-        profile.video_codec.to_string(),
-        "pipe:1".to_string(),
-    ]
-}
-
-fn rudp_audio_ffmpeg_args(options: &Options) -> Vec<String> {
-    vec![
-        "-hide_banner".to_string(),
-        "-loglevel".to_string(),
-        "warning".to_string(),
-        "-fflags".to_string(),
-        "nobuffer".to_string(),
-        "-flags".to_string(),
-        "low_delay".to_string(),
-        "-thread_queue_size".to_string(),
-        "256".to_string(),
-        "-f".to_string(),
-        "f32le".to_string(),
-        "-ar".to_string(),
-        options.audio_sample_rate.to_string(),
-        "-ac".to_string(),
-        options.audio_channels.to_string(),
-        "-i".to_string(),
-        "pipe:0".to_string(),
-        "-vn".to_string(),
-        "-ar".to_string(),
-        options.audio_sample_rate.to_string(),
-        "-ac".to_string(),
-        options.audio_channels.to_string(),
-        "-f".to_string(),
-        "f32le".to_string(),
-        "pipe:1".to_string(),
-    ]
-}
-
-fn ffmpeg_args(options: &Options) -> Vec<String> {
-    let _ = options.media_transport;
-    rudp_video_ffmpeg_args(options)
-}
-
-fn write_command_file(plan: &MuxPlan) -> Result<()> {
-    fs::write(&plan.command_file, &plan.command_script)
-        .with_context(|| format!("writing {}", plan.command_file.display()))
-}
-
-fn quote_powershell(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-fn powershell_array_literal(values: &[String]) -> String {
-    let joined = values
-        .iter()
-        .map(|value| quote_powershell(value))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("@({joined})")
-}
-
 fn ensure_state_dirs(options: &Options) -> Result<()> {
     fs::create_dir_all(&options.log_root)
         .with_context(|| format!("creating {}", options.log_root.display()))?;
     if let Some(parent) = options.store_path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    if let Some(parent) = options
-        .activation_store_path
-        .as_ref()
-        .and_then(|path| path.parent())
-    {
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    }
     Ok(())
 }
 
-/// Odin's document set, Muninn's own records, and the producer-agnostic media
-/// stream contract. Today Odin's document set (odin-core) is registered first
-/// and carries identical `muninn.*` type names and schema ids, so
-/// `MuninnRecords` registers the same strings again and binds nothing new;
-/// cultcache errors at startup if the two ever diverge. Odin's copies are to be
-/// deleted, at which point `muninn-contracts` becomes the sole owner of every
-/// `muninn.*` binding. The registration stays so that deletion changes nothing
-/// here.
+/// Muninn's typed records, Idunn runtime presence health, and Odin's external provider advertisement.
 #[derive(Clone, Copy, Debug, Default)]
 struct MuninnDocuments;
 
 impl cultmesh_rs::CultMeshDocumentSet for MuninnDocuments {
     fn register_cache(&self, cache: &mut cultcache_rs::CultCache) -> Result<()> {
-        OdinDocuments.register_cache(cache)?;
         MuninnRecords.register_cache(cache)?;
-        cache.register_entry_type::<GameCultMediaStreamAdvertisementRecord>()?;
-        cache.register_entry_type::<GameCultMediaStreamRequestRecord>()?;
         cache.register_entry_type::<GameCultRuntimePresenceHealthRecord>()?;
+        cache.register_entry_type::<EveProviderAdvertisementRecord>()?;
         Ok(())
     }
 
     fn register_documents(&self, registry: &mut cultnet_rs::CultNetDocumentRegistry) -> Result<()> {
-        OdinDocuments.register_documents(registry)?;
         MuninnRecords.register_documents(registry)?;
-        registry.register(
-            cultnet_rs::CultNetDocumentBinding::for_entry_with_schema_id::<
-                GameCultMediaStreamAdvertisementRecord,
-            >(
-                GAMECULT_MEDIA_STREAM_ADVERTISEMENT_SCHEMA.to_string(),
-                GAMECULT_MEDIA_STREAM_ADVERTISEMENT_SCHEMA.to_string(),
-            ),
-        );
-        registry.register(
-            cultnet_rs::CultNetDocumentBinding::for_entry_with_schema_id::<
-                GameCultMediaStreamRequestRecord,
-            >(
-                GAMECULT_MEDIA_STREAM_REQUEST_SCHEMA.to_string(),
-                GAMECULT_MEDIA_STREAM_REQUEST_SCHEMA.to_string(),
-            ),
-        );
         registry.register(
             cultnet_rs::CultNetDocumentBinding::for_entry_with_schema_id::<
                 GameCultRuntimePresenceHealthRecord,
             >(
                 GAMECULT_RUNTIME_PRESENCE_HEALTH_SCHEMA.to_string(),
                 GAMECULT_RUNTIME_PRESENCE_HEALTH_SCHEMA.to_string(),
+            ),
+        );
+        registry.register(
+            cultnet_rs::CultNetDocumentBinding::for_entry_with_schema_id::<
+                EveProviderAdvertisementRecord,
+            >(
+                "gamecult.eve.provider_advertisement".to_string(),
+                EVE_PROVIDER_ADVERTISEMENT_SCHEMA.to_string(),
             ),
         );
         Ok(())
@@ -9286,34 +6910,8 @@ impl Options {
         let mut options = Options {
             mode: Mode::Serve,
             store_path: PathBuf::from("C:/Meta/Odin/state/muninn.telemetry.cc"),
-            activation_store_path: Some(PathBuf::from(MUNINN_DEFAULT_ACTIVATION_STORE_PATH)),
             surface_id: "muninn.telemetry.local".to_string(),
-            stream_id: "muninn.raven.av.rudp".to_string(),
-            stream_filter_explicit: false,
-            stream_action: "start".to_string(),
             host_id: "raven".to_string(),
-            target_host: String::new(),
-            port: 5200,
-            media_rudp_bind: "0.0.0.0:5220".parse().expect("literal socket address"),
-            media_rudp_advertise: None,
-            media_transport: MediaTransport::Rudp,
-            media_packet_bytes: MUNINN_RUDP_MEDIA_PACKET_BYTES,
-            rudp_video_bitrate_kbps: MUNINN_RUDP_MEDIA_VIDEO_BITRATE_KBPS,
-            rudp_latency_budget_ms: MUNINN_RUDP_MEDIA_DEFAULT_LATENCY_BUDGET_MS as u32,
-            width: 1920,
-            height: 1080,
-            framerate: 30,
-            ddagrab_output_index: 0,
-            capture_video: true,
-            capture_audio: true,
-            audio_device: "Realtek".to_string(),
-            audio_source_id_override: None,
-            video_sources: Vec::new(),
-            audio_sources: Vec::new(),
-            audio_sample_rate: 48000,
-            audio_channels: 2,
-            ffmpeg_path: "ffmpeg".to_string(),
-            loopback_script: PathBuf::from("scripts/wasapi-loopback-capture.ps1"),
             log_root: PathBuf::from("C:/Meta/Odin/logs/muninn"),
             interval_seconds: None,
             move_id: "move-usb".to_string(),
@@ -9355,7 +6953,6 @@ impl Options {
             hid_controller_rudp_target: None,
             hid_controller_rudp_bind: None,
             hid_controller_rudp_advertise: None,
-            command_rudp_advertise: None,
             hid_controller_receipt_retention_seconds: 3_600,
         };
 
@@ -9363,13 +6960,9 @@ impl Options {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "serve" => options.mode = Mode::Serve,
-                "activate" => options.mode = Mode::Activate,
-                "request-stream" => options.mode = Mode::RequestStream,
                 "request-move-light" => options.mode = Mode::RequestMoveLight,
                 "set-move-hue-program" => options.mode = Mode::SetMoveHueProgram,
                 "move-hue-program-status" => options.mode = Mode::MoveHueProgramStatus,
-                "capture-stream-status" => options.mode = Mode::CaptureStreamStatus,
-                "obs-catalog-status" => options.mode = Mode::ObsCatalogStatus,
                 "move-light-status" => options.mode = Mode::MoveLightStatus,
                 "move-identity-status" => options.mode = Mode::MoveIdentityStatus,
                 "move-source-status" => options.mode = Mode::MoveSourceStatus,
@@ -9378,103 +6971,9 @@ impl Options {
                 "quest-access-status" => options.mode = Mode::QuestAccessStatus,
                 "move-tracker-worker" => options.mode = Mode::MoveTrackerWorker,
                 "--health" => options.mode = Mode::Health,
-                "--dry-run" => options.mode = Mode::DryRun,
                 "--store" => options.store_path = PathBuf::from(take_value(&mut args, "--store")?),
-                "--activate-store" => {
-                    options.activation_store_path =
-                        Some(PathBuf::from(take_value(&mut args, "--activate-store")?))
-                }
                 "--surface" => options.surface_id = take_value(&mut args, "--surface")?,
-                "--stream" => {
-                    options.stream_id = take_value(&mut args, "--stream")?;
-                    options.stream_filter_explicit = true;
-                }
-                "--stream-action" => {
-                    options.stream_action = take_value(&mut args, "--stream-action")?
-                }
                 "--host" => options.host_id = take_value(&mut args, "--host")?,
-                "--target-host" => options.target_host = take_value(&mut args, "--target-host")?,
-                "--port" => options.port = take_value(&mut args, "--port")?.parse()?,
-                "--obs-target-host" | "--obs-port" => {
-                    return Err(anyhow!(
-                        "{arg} has been removed; Muninn no longer dials a receiver. Receivers dial the endpoint Muninn advertises from --media-rudp-bind / --media-rudp-advertise"
-                    ));
-                }
-                "--media-rudp-bind" => {
-                    options.media_rudp_bind = take_value(&mut args, "--media-rudp-bind")?
-                        .parse()
-                        .context("--media-rudp-bind must be a socket address")?
-                }
-                "--media-rudp-advertise" => {
-                    options.media_rudp_advertise =
-                        Some(take_value(&mut args, "--media-rudp-advertise")?)
-                }
-                "--media-transport" => {
-                    options.media_transport =
-                        parse_media_transport(&take_value(&mut args, "--media-transport")?)?
-                }
-                "--media-packet-bytes" => {
-                    options.media_packet_bytes =
-                        take_value(&mut args, "--media-packet-bytes")?.parse()?
-                }
-                "--rudp-video-bitrate-kbps" => {
-                    let bitrate = take_value(&mut args, "--rudp-video-bitrate-kbps")?
-                        .parse()
-                        .context("--rudp-video-bitrate-kbps must be a positive integer")?;
-                    if bitrate == 0 {
-                        return Err(anyhow!(
-                            "--rudp-video-bitrate-kbps must be greater than zero"
-                        ));
-                    }
-                    options.rudp_video_bitrate_kbps = bitrate;
-                }
-                "--rudp-latency-budget-ms" => {
-                    let latency_budget = take_value(&mut args, "--rudp-latency-budget-ms")?
-                        .parse()
-                        .context("--rudp-latency-budget-ms must be a positive integer")?;
-                    if latency_budget == 0 {
-                        return Err(anyhow!(
-                            "--rudp-latency-budget-ms must be greater than zero"
-                        ));
-                    }
-                    options.rudp_latency_budget_ms = clamp_latency_budget_ms(latency_budget);
-                }
-                "--width" => options.width = take_value(&mut args, "--width")?.parse()?,
-                "--height" => options.height = take_value(&mut args, "--height")?.parse()?,
-                "--framerate" => {
-                    options.framerate = take_value(&mut args, "--framerate")?.parse()?
-                }
-                "--ddagrab-output-index" => {
-                    options.ddagrab_output_index =
-                        take_value(&mut args, "--ddagrab-output-index")?.parse()?
-                }
-                "--no-video" => options.capture_video = false,
-                "--no-audio" => options.capture_audio = false,
-                "--audio-device" => options.audio_device = take_value(&mut args, "--audio-device")?,
-                "--audio-source-id" => {
-                    options.audio_source_id_override =
-                        Some(take_value(&mut args, "--audio-source-id")?)
-                }
-                "--video-source" => options.video_sources.push(parse_catalog_source(&take_value(
-                    &mut args,
-                    "--video-source",
-                )?)?),
-                "--audio-source" => options.audio_sources.push(parse_catalog_source(&take_value(
-                    &mut args,
-                    "--audio-source",
-                )?)?),
-                "--audio-sample-rate" => {
-                    options.audio_sample_rate =
-                        take_value(&mut args, "--audio-sample-rate")?.parse()?
-                }
-                "--audio-channels" => {
-                    options.audio_channels = take_value(&mut args, "--audio-channels")?.parse()?
-                }
-                "--ffmpeg" => options.ffmpeg_path = take_value(&mut args, "--ffmpeg")?,
-                "--loopback-script" => {
-                    options.loopback_script =
-                        PathBuf::from(take_value(&mut args, "--loopback-script")?)
-                }
                 "--log-root" => {
                     options.log_root = PathBuf::from(take_value(&mut args, "--log-root")?)
                 }
@@ -9596,12 +7095,6 @@ impl Options {
                     options.quest_video_input_stream_id =
                         Some(take_value(&mut args, "--quest-video-input-stream")?)
                 }
-                "--odin-cultmesh-rudp" => {
-                    let _ = take_value(&mut args, "--odin-cultmesh-rudp")?;
-                    return Err(anyhow!(
-                        "--odin-cultmesh-rudp has been removed; use --odin-cultmesh-uri cultmesh://odin/rendezvous/provider-catalog and let CultMesh resolve Odin's transport"
-                    ));
-                }
                 "--odin-cultmesh-uri" => {
                     options.odin_cultmesh_uri = Some(take_value(&mut args, "--odin-cultmesh-uri")?)
                 }
@@ -9623,16 +7116,6 @@ impl Options {
                     options.hid_controller_rudp_advertise =
                         Some(take_value(&mut args, "--hid-controller-rudp-advertise")?)
                 }
-                "--command-rudp-bind" => {
-                    let _ = take_value(&mut args, "--command-rudp-bind")?;
-                    return Err(anyhow!(
-                        "--command-rudp-bind has been removed; the Eve command ingress was quarantined (tag parked/muninn-eve-surface)"
-                    ));
-                }
-                "--command-rudp-advertise" => {
-                    options.command_rudp_advertise =
-                        Some(take_value(&mut args, "--command-rudp-advertise")?)
-                }
                 "--hid-controller-receipt-retention-seconds" => {
                     options.hid_controller_receipt_retention_seconds = take_value(
                         &mut args,
@@ -9647,18 +7130,6 @@ impl Options {
                             "--hid-controller-receipt-retention-seconds must be greater than zero"
                         ));
                     }
-                }
-                "--capture-command-rudp-bind" => {
-                    let _ = take_value(&mut args, "--capture-command-rudp-bind")?;
-                    return Err(anyhow!(
-                        "--capture-command-rudp-bind has been removed; Muninn serve reads capture commands from Odin/CultMesh discovery"
-                    ));
-                }
-                "--capture-command-rudp-target" => {
-                    let _ = take_value(&mut args, "--capture-command-rudp-target")?;
-                    return Err(anyhow!(
-                        "--capture-command-rudp-target has been removed; use --odin-cultmesh-uri so request-stream publishes through Odin/CultMesh"
-                    ));
                 }
                 "--color" => options.move_colors.push(take_value(&mut args, "--color")?),
                 "--duration-ms" => options
@@ -9700,11 +7171,6 @@ impl Options {
         }
         if options.move_hue_cycle_ms == 0 {
             return Err(anyhow!("--move-hue-cycle-ms must be greater than zero"));
-        }
-        if !options.capture_video && !options.capture_audio {
-            return Err(anyhow!(
-                "Muninn activation must keep at least one leg alive; do not pass both --no-video and --no-audio"
-            ));
         }
         if options.move_evidence_verse_id.trim().is_empty() {
             return Err(anyhow!("--move-evidence-verse must be non-empty"));
@@ -9812,48 +7278,6 @@ fn timestamp_ns() -> Result<i64> {
     i64::try_from(nanos).context("system timestamp does not fit i64 nanoseconds")
 }
 
-fn media_transport_id(transport: &MediaTransport) -> &'static str {
-    match transport {
-        MediaTransport::Rudp => CULTNET_RUDP_PROTOCOL_ID,
-    }
-}
-
-fn media_transport_cli(transport: &MediaTransport) -> &'static str {
-    match transport {
-        MediaTransport::Rudp => "rudp",
-    }
-}
-
-fn parse_media_transport(value: &str) -> Result<MediaTransport> {
-    match value.to_ascii_lowercase().as_str() {
-        "rudp" | "cultnet-rudp" | "cultmesh-rudp" | CULTNET_RUDP_PROTOCOL_ID => {
-            Ok(MediaTransport::Rudp)
-        }
-        _ => Err(anyhow!(
-            "--media-transport must be one of: rudp, cultnet-rudp"
-        )),
-    }
-}
-
-fn parse_catalog_source(value: &str) -> Result<CatalogSource> {
-    let Some((id, label)) = value.split_once('=') else {
-        return Err(anyhow!(
-            "source catalog entries must be formatted as <source-id>=<display-label>"
-        ));
-    };
-    let id = id.trim();
-    let label = label.trim();
-    if id.is_empty() || label.is_empty() {
-        return Err(anyhow!(
-            "source catalog entries must include a non-empty source id and display label"
-        ));
-    }
-    Ok(CatalogSource {
-        id: id.to_string(),
-        label: label.to_string(),
-    })
-}
-
 fn parse_move_marker_camera_source(value: &str) -> Result<MoveMarkerCameraSource> {
     let Some((camera_id, device_path)) = value.split_once('=') else {
         return Err(anyhow!(
@@ -9872,7 +7296,7 @@ fn parse_move_marker_camera_source(value: &str) -> Result<MoveMarkerCameraSource
 }
 
 fn help_text() -> &'static str {
-    "Usage: muninn [serve|activate|request-stream|capture-stream-status|obs-catalog-status|request-move-light|move-light-status|move-identity-status|move-source-status|move-state-status|claim-move-host|quest-access-status] [--store <path>] [--activate-store <path>] [--stream-action <start|stop>] [--target-host <cultmesh-uri>] [--media-transport <rudp>] [--media-rudp-bind <addr>] [--media-rudp-advertise <host:port>] [--media-packet-bytes <bytes>] [--rudp-video-bitrate-kbps <kbps>] [--rudp-latency-budget-ms <ms>] [--video-source <source-id=label>] [--audio-source <source-id=label>] [--audio-source-id <source-id>] [--no-video] [--no-audio] [--loopback-script <path>] [--ffmpeg <path>] [--odin-cultmesh-uri <cultmesh-uri>] [--move-state <move-id>=<hidraw-path>] [--move-marker-camera <camera-id>=<device-path>] [--move-psmoveapi-tracker] [--move-tracker-exposure-milli <0..1000>] [--move-marker-width <px>] [--move-marker-height <px>] [--move-marker-fps <fps>] [--move-host <bt-addr>] [--move-evidence-stream <stream-id>] [--move-evidence-verse <verse-id>] [--move-evidence-ring-slots <slots>] [--move-evidence-slot-bytes <bytes>] [--move-evidence-snapshot <path>] [--quest-adb] [--quest-serial <serial>] [--quest-input-stream <stream-id>] [--quest-pose-stream <stream-id>] [--quest-video-input-stream <stream-id>] [--dry-run] [--health]\n\nMuninn is Odin's portable telemetry Verse assembler. serve publishes cheap typed telemetry affordances, optional Quest USB access surfaces, and the explicitly configured Move runtime; when serve receives --move-state, --move-marker-camera, --move-host, or --move-evidence-stream it may publish source-local Move controller state, source-local optical marker candidates, typed Move identity records, a CultMesh Move evidence stream, optionally write a latest one-copy Move proof evidence snapshot for Mimir field capture/replay, and keep USB-attached PS Moves claimed to that explicit Bluetooth host; --move-psmoveapi-tracker delegates camera exposure and optical extraction to the reference PSMoveAPI backend while Muninn retains stable-ID light actuation; serve consumes typed capture stream commands from its provider-owned activation store and owns the local ffmpeg/loopback activation child lifecycle, listens for media receivers on --media-rudp-bind and advertises that endpoint (--media-rudp-advertise when the bind address is not reachable as-is), and publishes its discovery advertisement through --odin-cultmesh-uri; activate starts an explicitly requested local CultNet RUDP stream as a daemon child that serves every receiver dialling --media-rudp-bind; request-stream discovers the provider through Odin and sends its typed command to that provider; obs-catalog-status pulls Odin-owned muninn.obs_stream_catalog discovery into the local compatibility store for OBS; capture-stream-status reads typed capture stream command receipts; use --no-video or --no-audio to request one leg over the CultNet RUDP media lane; request-move-light publishes a typed Move light command for Muninn serve to execute; move-light-status reads typed command receipts; move-identity-status reads typed Move identity records; move-source-status prints live Move source discovery; move-state-status reads typed controller-state records; claim-move-host assigns USB-attached PS Moves to a Bluetooth host; quest-access-status reads typed Quest access state."
+    "Usage: muninn [serve|request-move-light|move-light-status|set-move-hue-program|move-hue-program-status|move-identity-status|move-source-status|move-state-status|claim-move-host|quest-access-status] [--store <path>] [--surface <id>] [--host <id>] [--log-root <path>] [--interval-seconds <secs>] [--odin-cultmesh-uri <cultmesh-uri>] [--hid-controller-rudp-bind <addr>] [--hid-controller-rudp-advertise <host:port>] [--hid-controller-rudp-target <addr>] [--hid-controller-receipt-retention-seconds <secs>] [--move-state <move-id>=<hidraw-path>] [--move-marker-camera <camera-id>=<device-path>] [--move-psmoveapi-tracker] [--move-tracker-exposure-milli <0..1000>] [--move-marker-width <px>] [--move-marker-height <px>] [--move-marker-fps <fps>] [--move-host <bt-addr>] [--move-evidence-stream <stream-id>] [--move-evidence-verse <verse-id>] [--move-evidence-ring-slots <slots>] [--move-evidence-slot-bytes <bytes>] [--move-evidence-snapshot <path>] [--quest-adb] [--quest-serial <serial>] [--quest-input-stream <stream-id>] [--quest-pose-stream <stream-id>] [--quest-video-input-stream <stream-id>] [--health]\n\nMuninn is the local sensor, PS Move, Quest access, and HID controller telemetry daemon. serve publishes local telemetry state, optional Quest USB access surfaces, and the explicitly configured Move and HID controller runtime; when serve receives --move-state, --move-marker-camera, --move-host, or --move-evidence-stream it publishes Move controller state, optical marker candidates, Move identity records, a CultMesh Move evidence stream, optional proof snapshots, and keeps USB-attached PS Moves claimed to the configured Bluetooth host; --move-psmoveapi-tracker delegates camera exposure and optical extraction to the reference PSMoveAPI backend while Muninn retains stable-ID light actuation; request-move-light publishes a typed Move light command for Muninn serve to execute; move-light-status reads typed command receipts; move-identity-status reads typed Move identity records; move-source-status prints live Move source discovery; move-state-status reads typed controller-state records; claim-move-host assigns USB-attached PS Moves to a Bluetooth host; quest-access-status reads typed Quest access state."
 }
 
 fn parse_move_state_source(value: &str) -> Result<MoveStateSource> {
@@ -9895,153 +7319,6 @@ fn parse_move_state_source(value: &str) -> Result<MoveStateSource> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media_send::{MediaKind, QueuedMediaGroup};
-
-    fn media_stream_request() -> GameCultMediaStreamRequestRecord {
-        GameCultMediaStreamRequestRecord {
-            request_id: "req-1".into(),
-            stream_id: "muninn.raven.av.rudp".into(),
-            producer_id: "raven".into(),
-            receiver_id: "starfire.obs".into(),
-            action: "start".into(),
-            state: "pending".into(),
-            video_source_id: "display:0".into(),
-            audio_source_id: "wasapi-loopback:Realtek".into(),
-            video_codec: "h264".into(),
-            audio_codec: "pcm-f32le-interleaved".into(),
-            video_bitrate_kbps: 8_000,
-            latency_budget_ms: 200,
-            media_packet_bytes: 0,
-            detail: String::new(),
-            updated_at: "2026-09-10T00:00:00Z".into(),
-        }
-    }
-
-    #[test]
-    fn a_media_stream_request_becomes_the_command_the_tick_already_runs() {
-        let options = Options::parse(["serve"].into_iter().map(String::from)).unwrap();
-        let command = command_from_media_stream_request(&options, &media_stream_request()).unwrap();
-        assert_eq!(command.command_id, "req-1");
-        assert_eq!(command.host_id, options.host_id);
-        assert_eq!(command.action, "start");
-        assert_eq!(command.state, "pending");
-        assert_eq!(
-            command.obs_target_host, None,
-            "the receiver dials Muninn, not the reverse"
-        );
-        assert_eq!(command.obs_port, 0);
-        assert_eq!(command.rudp_video_bitrate_kbps, 8_000);
-        assert_eq!(command.rudp_latency_budget_ms, 200);
-        assert_eq!(
-            command.media_packet_bytes, options.media_packet_bytes as u32,
-            "zero takes the producer default"
-        );
-        assert_eq!(command.video_source_id, "display:0");
-        assert_eq!(command.requested_by, "starfire.obs");
-        assert!(
-            command.updated_at.starts_with("unix-"),
-            "stamped by Muninn's clock, not the consumer's: {}",
-            command.updated_at
-        );
-        assert!(
-            command.updated_at.as_str() > "unix-1783295838",
-            "a fresh request must outrank a command stored in July; the tick orders by this string"
-        );
-    }
-
-    #[test]
-    fn an_unsupported_codec_is_refused_with_the_supported_ones_named() {
-        let options = Options::parse(["serve"].into_iter().map(String::from)).unwrap();
-        let mut request = media_stream_request();
-        request.video_codec = "av1".into();
-        let error = command_from_media_stream_request(&options, &request)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("h264") && error.contains("av1"), "{error}");
-        let mut request = media_stream_request();
-        request.audio_codec = "opus".into();
-        let error = command_from_media_stream_request(&options, &request)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("pcm-f32le-interleaved"), "{error}");
-    }
-
-    #[test]
-    fn omitted_sources_become_the_disabled_sentinels() {
-        let options = Options::parse(["serve"].into_iter().map(String::from)).unwrap();
-        let mut request = media_stream_request();
-        request.audio_source_id.clear();
-        request.audio_codec.clear();
-        let command = command_from_media_stream_request(&options, &request).unwrap();
-        assert_eq!(command.audio_source_id, MUNINN_DISABLED_AUDIO_SOURCE_ID);
-        assert_eq!(command.video_source_id, "display:0");
-    }
-
-    #[test]
-    fn a_stop_carries_no_sources() {
-        let options = Options::parse(["serve"].into_iter().map(String::from)).unwrap();
-        let mut request = media_stream_request();
-        request.action = "stop".into();
-        request.video_source_id.clear();
-        request.audio_source_id.clear();
-        request.video_codec.clear();
-        request.audio_codec.clear();
-        let command = command_from_media_stream_request(&options, &request).unwrap();
-        assert_eq!(command.action, "stop");
-    }
-
-    /// A wrong advertised address is a stream nobody can reach, so the
-    /// fallbacks are ordered and the last resort is a refusal, not a guess.
-    #[test]
-    fn the_advertised_media_endpoint_is_explicit_or_derived_never_guessed() {
-        let mut options = Options::parse(["serve"].into_iter().map(String::from)).unwrap();
-        let error = advertised_media_endpoint(&options).unwrap_err().to_string();
-        assert!(
-            error.contains("0.0.0.0:5220") && error.contains("--media-rudp-advertise"),
-            "{error}"
-        );
-
-        options.command_rudp_advertise = Some("10.77.0.2:17886".into());
-        assert_eq!(
-            advertised_media_endpoint(&options).unwrap(),
-            "10.77.0.2:5220",
-            "the command host, on the media port"
-        );
-
-        options.media_rudp_bind = "192.168.1.84:5221".parse().unwrap();
-        assert_eq!(
-            advertised_media_endpoint(&options).unwrap(),
-            "192.168.1.84:5221",
-            "a real bind address is itself the endpoint"
-        );
-
-        options.media_rudp_advertise = Some("raven.lan:5220".into());
-        assert_eq!(
-            advertised_media_endpoint(&options).unwrap(),
-            "raven.lan:5220",
-            "an explicit advertisement wins"
-        );
-    }
-
-    #[test]
-    fn the_activation_child_is_told_where_to_listen() {
-        let options = Options::parse(
-            ["serve", "--media-rudp-bind", "0.0.0.0:6001"]
-                .into_iter()
-                .map(String::from),
-        )
-        .unwrap();
-        assert_eq!(options.media_rudp_bind.to_string(), "0.0.0.0:6001");
-        for removed in ["--obs-target-host", "--obs-port"] {
-            let error = Options::parse(["serve", removed, "x"].into_iter().map(String::from))
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains("removed") && error.contains("--media-rudp-bind"),
-                "{error}"
-            );
-        }
-    }
     use serde::Deserialize;
 
     #[derive(Default)]
@@ -10073,271 +7350,11 @@ mod tests {
     }
 
     #[test]
-    fn serve_is_default_and_does_not_activate_streams() {
+    fn serve_is_default() {
         let options = Options::parse([].into_iter()).unwrap();
 
         assert_eq!(options.mode, Mode::Serve);
         assert!(options.interval_seconds.is_none());
-        assert_eq!(
-            options.activation_store_path,
-            Some(PathBuf::from(MUNINN_DEFAULT_ACTIVATION_STORE_PATH))
-        );
-        assert_eq!(
-            options.rudp_video_bitrate_kbps,
-            MUNINN_RUDP_MEDIA_VIDEO_BITRATE_KBPS
-        );
-    }
-
-    #[test]
-    fn serve_can_publish_distinct_activation_store_path() {
-        let options = Options::parse(
-            [
-                "serve",
-                "--store",
-                "C:/Meta/Odin/state/muninn.telemetry.cc",
-                "--activate-store",
-                "C:/Meta/Odin/state/muninn.activate.cc",
-            ]
-            .into_iter()
-            .map(String::from),
-        )
-        .unwrap();
-
-        assert_eq!(
-            options.activation_store_path,
-            Some(PathBuf::from("C:/Meta/Odin/state/muninn.activate.cc"))
-        );
-    }
-
-    #[test]
-    fn parse_accepts_independent_obs_source_catalog_entries() {
-        let options = Options::parse(
-            [
-                "serve",
-                "--video-source",
-                "display:0=Raven display 1",
-                "--video-source",
-                "display:1=Raven display 2",
-                "--audio-source",
-                "wasapi-loopback:Realtek=Raven Realtek loopback",
-                "--audio-source",
-                "wasapi-loopback:Headphones=Raven headphones loopback",
-                "--audio-source",
-                "wasapi-input:Microphone=Raven microphone input",
-            ]
-            .into_iter()
-            .map(String::from),
-        )
-        .unwrap();
-
-        assert_eq!(
-            video_source_catalog(&options),
-            vec![
-                CatalogSource {
-                    id: "display:0".to_string(),
-                    label: "Raven display 1".to_string(),
-                },
-                CatalogSource {
-                    id: "display:1".to_string(),
-                    label: "Raven display 2".to_string(),
-                }
-            ]
-        );
-        assert_eq!(
-            audio_source_catalog(&options),
-            vec![
-                CatalogSource {
-                    id: "wasapi-loopback:Realtek".to_string(),
-                    label: "Raven Realtek loopback".to_string(),
-                },
-                CatalogSource {
-                    id: "wasapi-loopback:Headphones".to_string(),
-                    label: "Raven headphones loopback".to_string(),
-                },
-                CatalogSource {
-                    id: "wasapi-input:Microphone".to_string(),
-                    label: "Raven microphone input".to_string(),
-                }
-            ]
-        );
-    }
-
-    #[test]
-    fn parse_audio_source_spec_accepts_loopback_and_input_sources() {
-        assert_eq!(
-            parse_audio_source_spec("wasapi-loopback:Realtek"),
-            Some(AudioSourceSpec {
-                kind: AudioSourceKind::Loopback,
-                device: "Realtek".to_string(),
-            })
-        );
-        assert_eq!(
-            parse_audio_source_spec("wasapi-input:Microphone"),
-            Some(AudioSourceSpec {
-                kind: AudioSourceKind::Input,
-                device: "Microphone".to_string(),
-            })
-        );
-    }
-
-    #[test]
-    fn obs_source_catalog_falls_back_to_configured_capture_pair() {
-        let options = Options::parse(
-            [
-                "serve",
-                "--host",
-                "raven",
-                "--ddagrab-output-index",
-                "1",
-                "--audio-device",
-                "Realtek",
-            ]
-            .into_iter()
-            .map(String::from),
-        )
-        .unwrap();
-
-        assert_eq!(
-            video_source_catalog(&options),
-            vec![CatalogSource {
-                id: "display:1".to_string(),
-                label: "raven display 2".to_string(),
-            }]
-        );
-        assert_eq!(
-            audio_source_catalog(&options),
-            vec![CatalogSource {
-                id: "wasapi-loopback:Realtek".to_string(),
-                label: "raven loopback (Realtek)".to_string(),
-            }]
-        );
-    }
-
-    #[test]
-    fn parse_accepts_single_leg_rudp_activation_requests() {
-        let video_only = Options::parse(
-            [
-                "activate",
-                "--media-transport",
-                "rudp",
-                "--no-audio",
-                "--stream",
-                "muninn.raven.video.rudp",
-            ]
-            .into_iter()
-            .map(String::from),
-        )
-        .unwrap();
-        assert!(video_only.capture_video);
-        assert!(!video_only.capture_audio);
-        assert_eq!(
-            video_source_id_for_options(&video_only),
-            "display:0".to_string()
-        );
-        assert_eq!(
-            audio_source_id_for_options(&video_only),
-            MUNINN_DISABLED_AUDIO_SOURCE_ID.to_string()
-        );
-
-        let audio_only = Options::parse(
-            [
-                "activate",
-                "--media-transport",
-                "rudp",
-                "--no-video",
-                "--stream",
-                "muninn.raven.audio.rudp",
-            ]
-            .into_iter()
-            .map(String::from),
-        )
-        .unwrap();
-        assert!(!audio_only.capture_video);
-        assert!(audio_only.capture_audio);
-        assert_eq!(
-            video_source_id_for_options(&audio_only),
-            MUNINN_DISABLED_VIDEO_SOURCE_ID.to_string()
-        );
-        assert_eq!(
-            audio_source_id_for_options(&audio_only),
-            "wasapi-loopback:Realtek".to_string()
-        );
-    }
-
-    #[test]
-    fn loopback_args_switch_to_capture_mode_for_input_sources() {
-        let options = Options::parse(
-            [
-                "activate",
-                "--target-host",
-                "cultmesh://odin/media/muninn-raven-av",
-                "--audio-source-id",
-                "wasapi-input:Microphone (USB Audio)",
-            ]
-            .into_iter()
-            .map(String::from),
-        )
-        .unwrap();
-
-        let args = loopback_args(&options);
-        assert!(args.contains(&"Capture".to_string()));
-        assert!(!args.contains(&"-Loopback".to_string()));
-        assert!(args.contains(&"Microphone (USB Audio)".to_string()));
-    }
-
-    #[test]
-    fn parse_rejects_activation_when_both_media_legs_are_disabled() {
-        let error = Options::parse(
-            [
-                "activate",
-                "--media-transport",
-                "rudp",
-                "--no-video",
-                "--no-audio",
-            ]
-            .into_iter()
-            .map(String::from),
-        )
-        .unwrap_err()
-        .to_string();
-
-        assert!(error.contains("at least one leg alive"));
-    }
-
-    #[test]
-    fn media_activation_requires_cultmesh_target_uri() {
-        let options = Options::parse(["activate"].into_iter().map(String::from)).unwrap();
-
-        let error = require_media_target_uri(&options).unwrap_err().to_string();
-        assert!(error.contains("--target-host is required"));
-
-        let options = Options::parse(
-            ["activate", "--target-host", "198.51.100.66"]
-                .into_iter()
-                .map(String::from),
-        )
-        .unwrap();
-        let error = require_media_target_uri(&options).unwrap_err().to_string();
-        assert!(error.contains("cultmesh://"));
-
-        let options = Options::parse(["request-stream"].into_iter().map(String::from)).unwrap();
-
-        let error = build_capture_stream_command(&options)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("--target-host is required"));
-    }
-
-    #[test]
-    fn parse_rejects_blank_obs_source_catalog_entries() {
-        let error = Options::parse(
-            ["serve", "--video-source", "display:0="]
-                .into_iter()
-                .map(String::from),
-        )
-        .unwrap_err();
-
-        assert!(error.to_string().contains("non-empty source id"));
     }
 
     #[test]
@@ -10373,878 +7390,6 @@ mod tests {
         assert_eq!(
             options.odin_cultmesh_uri.as_deref(),
             Some("cultmesh://odin/rendezvous/provider-catalog")
-        );
-    }
-
-    #[test]
-    fn serve_rejects_removed_odin_cultmesh_rudp_startup_target() {
-        let error = Options::parse(
-            ["serve", "--odin-cultmesh-rudp", "203.0.113.10:17871"]
-                .into_iter()
-                .map(String::from),
-        )
-        .unwrap_err()
-        .to_string();
-
-        assert!(error.contains("--odin-cultmesh-rudp has been removed"));
-    }
-
-    #[test]
-    fn request_stream_rejects_raw_capture_command_rudp_target() {
-        let error = Options::parse(
-            [
-                "request-stream",
-                "--target-host",
-                "cultmesh://odin/media/muninn-raven-av",
-                "--capture-command-rudp-target",
-                "127.0.0.1:17872",
-            ]
-            .into_iter()
-            .map(String::from),
-        )
-        .unwrap_err()
-        .to_string();
-
-        assert!(error.contains("--capture-command-rudp-target has been removed"));
-    }
-
-    #[test]
-    fn serve_rejects_removed_capture_command_rudp_bind() {
-        let error = Options::parse(
-            ["serve", "--capture-command-rudp-bind", "127.0.0.1:17884"]
-                .into_iter()
-                .map(String::from),
-        )
-        .unwrap_err()
-        .to_string();
-
-        assert!(error.contains("--capture-command-rudp-bind has been removed"));
-    }
-
-    #[test]
-    fn request_stream_requires_odin_cultmesh_command_route() {
-        let options = Options::parse(
-            [
-                "request-stream",
-                "--host",
-                "raven",
-                "--stream",
-                "muninn.raven.av.rudp",
-                "--target-host",
-                "cultmesh://odin/media/muninn-raven-av",
-            ]
-            .into_iter()
-            .map(String::from),
-        )
-        .unwrap();
-        let error = request_capture_stream(options).unwrap_err().to_string();
-
-        assert!(error.contains("request-stream requires --odin-cultmesh-uri"));
-    }
-
-    #[test]
-    fn repeated_capture_stream_start_is_equivalent_when_media_shape_matches() {
-        let options = Options::parse(
-            [
-                "request-stream",
-                "--host",
-                "raven",
-                "--stream",
-                "muninn.raven.av.rudp",
-                "--target-host",
-                "cultmesh://odin/media/muninn-raven-av",
-                "--port",
-                "5204",
-                "--media-transport",
-                "rudp",
-                "--media-packet-bytes",
-                "800",
-            ]
-            .into_iter()
-            .map(String::from),
-        )
-        .unwrap();
-        let mut active = build_capture_stream_command(&options).unwrap();
-        active.command_id = "first-command".to_string();
-        active.state = "running".to_string();
-        let mut retry = build_capture_stream_command(&options).unwrap();
-        retry.command_id = "retry-command".to_string();
-
-        assert!(capture_stream_commands_start_equivalent(&active, &retry));
-
-        retry.media_packet_bytes = 940;
-        assert!(!capture_stream_commands_start_equivalent(&active, &retry));
-    }
-
-    #[test]
-    fn repeated_capture_stream_start_is_not_equivalent_when_split_leg_changes() {
-        let mut video_only = build_capture_stream_command(
-            &Options::parse(
-                [
-                    "request-stream",
-                    "--media-transport",
-                    "rudp",
-                    "--stream",
-                    "muninn.raven.video.rudp",
-                    "--target-host",
-                    "cultmesh://odin/media/muninn-raven-av",
-                    "--no-audio",
-                ]
-                .into_iter()
-                .map(String::from),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        video_only.command_id = "video-only".to_string();
-        video_only.state = "running".to_string();
-
-        let mut combined = build_capture_stream_command(
-            &Options::parse(
-                [
-                    "request-stream",
-                    "--media-transport",
-                    "rudp",
-                    "--stream",
-                    "muninn.raven.video.rudp",
-                    "--target-host",
-                    "cultmesh://odin/media/muninn-raven-av",
-                ]
-                .into_iter()
-                .map(String::from),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        combined.command_id = "combined".to_string();
-
-        assert!(!capture_stream_commands_start_equivalent(
-            &video_only,
-            &combined
-        ));
-        assert_eq!(
-            command_audio_source_id(&video_only),
-            MUNINN_DISABLED_AUDIO_SOURCE_ID
-        );
-        assert!(command_requests_video(&video_only));
-        assert!(!command_requests_audio(&video_only));
-    }
-
-    #[test]
-    fn repeated_capture_stream_start_is_equivalent_across_transport_specific_stream_ids() {
-        let mut active = build_capture_stream_command(
-            &Options::parse(
-                [
-                    "request-stream",
-                    "--host",
-                    "raven",
-                    "--stream",
-                    "muninn.raven.av.rudp",
-                    "--target-host",
-                    "cultmesh://odin/media/muninn-raven-av",
-                    "--port",
-                    "5204",
-                    "--media-transport",
-                    "rudp",
-                    "--audio-source-id",
-                    "wasapi-loopback:Speakers (Realtek(R) Audio)",
-                ]
-                .into_iter()
-                .map(String::from),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        active.command_id = "active-command".to_string();
-        active.state = "running".to_string();
-
-        let mut retry = build_capture_stream_command(
-            &Options::parse(
-                [
-                    "request-stream",
-                    "--host",
-                    "raven",
-                    "--stream",
-                    "muninn.raven.av.rudp",
-                    "--target-host",
-                    "cultmesh://odin/media/muninn-raven-av",
-                    "--port",
-                    "5204",
-                    "--media-transport",
-                    "rudp",
-                    "--audio-source-id",
-                    "wasapi-loopback:Speakers (Realtek(R) Audio)",
-                ]
-                .into_iter()
-                .map(String::from),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        retry.command_id = "retry-command".to_string();
-
-        assert_eq!(
-            canonical_muninn_stream_id(&active.stream_id),
-            canonical_muninn_stream_id(&retry.stream_id)
-        );
-        assert!(capture_stream_commands_start_equivalent(&active, &retry));
-    }
-
-    #[test]
-    fn latest_capture_stream_command_ids_canonicalizes_transport_specific_variants() {
-        let mut older = build_capture_stream_command(
-            &Options::parse(
-                [
-                    "request-stream",
-                    "--host",
-                    "raven",
-                    "--stream",
-                    "muninn.raven.av.rudp",
-                    "--target-host",
-                    "cultmesh://odin/media/muninn-raven-av",
-                    "--port",
-                    "5204",
-                    "--media-transport",
-                    "rudp",
-                ]
-                .into_iter()
-                .map(String::from),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        older.command_id = "older-command".to_string();
-        older.updated_at = "unix-1000".to_string();
-
-        let mut newer = older.clone();
-        newer.stream_id = "muninn.raven.av.rudp".to_string();
-        newer.command_id = "newer-command".to_string();
-        newer.updated_at = "unix-2000".to_string();
-
-        let latest = latest_capture_stream_command_ids(&[older, newer], "raven");
-
-        assert_eq!(latest.len(), 1);
-        assert_eq!(
-            latest.get("muninn.raven.av").map(String::as_str),
-            Some("newer-command")
-        );
-    }
-
-    /// A newer command that was already handled still shadows an older
-    /// pending one; the ordering is by the command's own stamp, which the
-    /// terminal writers no longer touch.
-    #[test]
-    fn a_handled_newer_command_still_outranks_an_older_pending_one() {
-        let options = Options::parse(["serve"].into_iter().map(String::from)).unwrap();
-        let mut live =
-            command_from_media_stream_request(&options, &media_stream_request()).unwrap();
-        live.updated_at = "unix-1789080649".to_string();
-        let mut handled = live.clone();
-        handled.command_id = "handled-later".to_string();
-        handled.state = "completed".to_string();
-        handled.updated_at = "unix-1789080650".to_string();
-        let latest =
-            latest_capture_stream_command_ids(&[live.clone(), handled.clone()], &options.host_id);
-        assert_eq!(
-            latest.get("muninn.raven.av").map(String::as_str),
-            Some("handled-later")
-        );
-    }
-
-    #[test]
-    fn media_target_contract_accepts_only_cultmesh_rudp() {
-        let options = Options::parse(
-            [
-                "activate",
-                "--target-host",
-                "cultmesh://odin/media/muninn-raven-av",
-                "--media-transport",
-                "rudp",
-            ]
-            .into_iter()
-            .map(String::from),
-        )
-        .unwrap();
-        assert_eq!(options.media_transport, MediaTransport::Rudp);
-        assert!(require_media_target_uri(&options).is_ok());
-
-        let raw_target_options = Options::parse(
-            ["activate", "--target-host", "198.51.100.66"]
-                .into_iter()
-                .map(String::from),
-        )
-        .unwrap();
-        let error = require_media_target_uri(&raw_target_options)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("cultmesh://"));
-    }
-
-    #[test]
-    fn builds_rudp_media_target_for_obs_plugin_activation() {
-        let options = Options::parse(
-            [
-                "activate",
-                "--media-transport",
-                "rudp",
-                "--stream",
-                "muninn.raven.av.rudp",
-                "--target-host",
-                "cultmesh://odin/media/muninn-raven-av",
-                "--port",
-                "5204",
-            ]
-            .into_iter()
-            .map(String::from),
-        )
-        .unwrap();
-
-        assert_eq!(options.media_packet_bytes, MUNINN_RUDP_MEDIA_PACKET_BYTES);
-        let plan = build_mux_plan(&options, "test".to_string());
-
-        assert_eq!(
-            plan.targets,
-            vec!["cultmesh://odin/media/muninn-raven-av#muninn.raven.av.rudp"]
-        );
-        assert!(!plan.command_line.contains("tee"));
-    }
-
-    #[test]
-    fn build_capture_stream_command_marks_disabled_legs_explicitly() {
-        let video_only = build_capture_stream_command(
-            &Options::parse(
-                [
-                    "request-stream",
-                    "--media-transport",
-                    "rudp",
-                    "--stream",
-                    "muninn.raven.video.rudp",
-                    "--no-audio",
-                    "--target-host",
-                    "cultmesh://odin/media/muninn-raven-av",
-                    "--port",
-                    "5204",
-                ]
-                .into_iter()
-                .map(String::from),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(video_only.video_source_id, "display:0");
-        assert_eq!(video_only.audio_source_id, MUNINN_DISABLED_AUDIO_SOURCE_ID);
-
-        let audio_only = build_capture_stream_command(
-            &Options::parse(
-                [
-                    "request-stream",
-                    "--media-transport",
-                    "rudp",
-                    "--stream",
-                    "muninn.raven.audio.rudp",
-                    "--no-video",
-                    "--target-host",
-                    "cultmesh://odin/media/muninn-raven-av",
-                    "--port",
-                    "5204",
-                ]
-                .into_iter()
-                .map(String::from),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(audio_only.video_source_id, MUNINN_DISABLED_VIDEO_SOURCE_ID);
-        assert_eq!(audio_only.audio_source_id, "wasapi-loopback:Realtek");
-    }
-
-    #[test]
-    fn rudp_video_encoder_outputs_annex_b_h264_for_packetizer() {
-        let options = Options::parse(
-            ["activate", "--media-transport", "rudp", "--framerate", "60"]
-                .into_iter()
-                .map(String::from),
-        )
-        .unwrap();
-
-        let args = rudp_video_ffmpeg_args(&options);
-        let profile = muninn_rudp_media_profile();
-
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-f" && pair[1] == "h264")
-        );
-        assert_eq!(profile.profile_id, MUNINN_RUDP_MEDIA_PROFILE_ID);
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-tune" && pair[1] == "ull")
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-bf" && pair[1] == "0")
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-rc" && pair[1] == "cbr")
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-rc-lookahead" && pair[1] == "0")
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-multipass" && pair[1] == "disabled")
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-strict_gop" && pair[1] == "1")
-        );
-        assert!(args.windows(2).any(|pair| pair[0] == "-ldkfs"
-            && pair[1] == MUNINN_RUDP_MEDIA_LOW_DELAY_KEY_FRAME_SCALE.to_string()));
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-spatial_aq" && pair[1] == "1")
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-temporal_aq" && pair[1] == "1")
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-aq-strength" && pair[1] == "8")
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-nonref_p" && pair[1] == "1")
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-b_ref_mode" && pair[1] == "disabled")
-        );
-        assert!(args.windows(2).any(|pair| pair[0] == "-dpb_size"
-            && pair[1] == MUNINN_RUDP_MEDIA_VIDEO_DPB_SIZE.to_string()));
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-preset" && pair[1] == "p5")
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-b:v" && pair[1] == "12000k")
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-maxrate" && pair[1] == "12000k")
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-bufsize" && pair[1] == "200k")
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-g" && pair[1] == "15")
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-keyint_min" && pair[1] == "15")
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-forced-idr" && pair[1] == "1")
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-aud" && pair[1] == "1")
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-fps_mode" && pair[1] == "cfr")
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-r" && pair[1] == "60")
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-an" && pair[1] == "-c:v")
-        );
-        assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
-    }
-
-    #[test]
-    fn rudp_video_encoder_uses_explicit_bitrate_budget() {
-        let options = Options::parse(
-            [
-                "activate",
-                "--media-transport",
-                "rudp",
-                "--target-host",
-                "cultmesh://odin/media/muninn-raven-av",
-                "--framerate",
-                "30",
-                "--rudp-video-bitrate-kbps",
-                "8000",
-            ]
-            .into_iter()
-            .map(String::from),
-        )
-        .unwrap();
-
-        let args = rudp_video_ffmpeg_args(&options);
-        let profile = muninn_rudp_media_profile_for_options(&options);
-
-        assert_eq!(profile.video_bitrate_kbps, 8000);
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-b:v" && pair[1] == "8000k")
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-maxrate" && pair[1] == "8000k")
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-bufsize" && pair[1] == "267k")
-        );
-    }
-
-    #[test]
-    fn rudp_video_vbv_buffer_tracks_lan_burst_budget() {
-        let thirty_fps = Options::parse(
-            ["activate", "--media-transport", "rudp", "--framerate", "30"]
-                .into_iter()
-                .map(String::from),
-        )
-        .unwrap();
-        let sixty_fps = Options::parse(
-            ["activate", "--media-transport", "rudp", "--framerate", "60"]
-                .into_iter()
-                .map(String::from),
-        )
-        .unwrap();
-        let profile = muninn_rudp_media_profile();
-
-        assert_eq!(
-            muninn_rudp_video_vbv_buffer_arg(&thirty_fps, &profile),
-            "400k"
-        );
-        assert_eq!(
-            muninn_rudp_video_vbv_buffer_arg(&sixty_fps, &profile),
-            "200k"
-        );
-    }
-
-    #[test]
-    fn rudp_video_gop_tracks_quarter_second_recovery_budget() {
-        let thirty_fps = Options::parse(
-            ["activate", "--media-transport", "rudp", "--framerate", "30"]
-                .into_iter()
-                .map(String::from),
-        )
-        .unwrap();
-        let sixty_fps = Options::parse(
-            ["activate", "--media-transport", "rudp", "--framerate", "60"]
-                .into_iter()
-                .map(String::from),
-        )
-        .unwrap();
-
-        assert_eq!(muninn_rudp_video_gop_frames(&thirty_fps), 8);
-        assert_eq!(muninn_rudp_video_gop_frames(&sixty_fps), 15);
-    }
-
-    fn send_single_access_unit(
-        config: crate::media_packetizer::VideoAnnexBStreamSendConfig,
-        access_unit: &[u8],
-    ) -> Vec<crate::media_packetizer::MuninnMediaSendPayload> {
-        let mut sender = crate::media_packetizer::VideoAnnexBStreamSendState::new(config).unwrap();
-        let mut groups = sender.push("2026-06-18T00:00:00Z", access_unit).unwrap();
-        groups.extend(sender.finish("2026-06-18T00:00:00Z").unwrap());
-        groups.into_iter().flatten().collect()
-    }
-
-    #[test]
-    fn default_rudp_media_packet_size_keeps_late_typed_video_wire_under_udp_mtu() {
-        let mut access_unit = Vec::new();
-        access_unit.extend_from_slice(&[0, 0, 0, 1, 0x65]);
-        access_unit.resize(MUNINN_RUDP_MEDIA_PACKET_BYTES, 0x80);
-
-        let payloads = send_single_access_unit(
-            crate::media_packetizer::VideoAnnexBStreamSendConfig {
-                stream_id: "muninn.raven.av.rudp".to_string(),
-                session_id: "session-1".to_string(),
-                codec: "h264".to_string(),
-                first_frame_id: 1_000_000,
-                first_pts_ticks: 3_000_000_000,
-                frame_duration_ticks: 3_000,
-                timebase_num: 1,
-                timebase_den: 90_000,
-                deadline_delay_ticks: 1_800,
-                max_payload_bytes: MUNINN_RUDP_MEDIA_PACKET_BYTES,
-                max_pending_bytes: MUNINN_RUDP_MEDIA_PACKET_BYTES * 2,
-                source_runtime_id: "muninn-test".to_string(),
-                source_role: "media-test".to_string(),
-            },
-            &access_unit,
-        );
-
-        assert_eq!(payloads.len(), 1);
-        assert!(
-            payloads[0].payload.len() <= MUNINN_RUDP_MEDIA_MAX_FRAGMENT_BYTES,
-            "typed media payload was {} bytes",
-            payloads[0].payload.len()
-        );
-        assert!(
-            payloads[0].payload.len()
-                + MUNINN_RUDP_FIXED_HEADER_BYTES
-                + crate::media_packetizer::MUNINN_MEDIA_RUDP_CHANNEL.len()
-                <= MUNINN_RUDP_IPV4_UDP_PAYLOAD_BYTES
-        );
-    }
-
-    #[test]
-    fn default_rudp_media_packet_size_keeps_chunked_video_wire_under_rudp_fragment_limit() {
-        let mut access_unit = Vec::new();
-        access_unit.extend_from_slice(&[0, 0, 0, 1, 0x65]);
-        access_unit.resize(MUNINN_RUDP_MEDIA_PACKET_BYTES * 64, 0x80);
-
-        let payloads = send_single_access_unit(
-            crate::media_packetizer::VideoAnnexBStreamSendConfig {
-                stream_id: "muninn.raven.av.rudp".to_string(),
-                session_id: "raven:2026-06-19T14-56-23Z:video".to_string(),
-                codec: "h264".to_string(),
-                first_frame_id: 1_000_000,
-                first_pts_ticks: 3_000_000_000,
-                frame_duration_ticks: 1_500,
-                timebase_num: 1,
-                timebase_den: 90_000,
-                deadline_delay_ticks: 1_500,
-                max_payload_bytes: MUNINN_RUDP_MEDIA_PACKET_BYTES,
-                max_pending_bytes: MUNINN_RUDP_MEDIA_PACKET_BYTES * 65,
-                source_runtime_id: "raven".to_string(),
-                source_role: "muninn.rudp.video".to_string(),
-            },
-            &access_unit,
-        );
-
-        assert!(payloads.len() > 1);
-        let largest = payloads
-            .iter()
-            .map(|payload| payload.payload.len())
-            .max()
-            .unwrap();
-        assert!(
-            largest <= MUNINN_RUDP_MEDIA_MAX_FRAGMENT_BYTES,
-            "largest typed media payload was {largest} bytes"
-        );
-    }
-
-    #[test]
-    fn rudp_media_hub_serves_lossy_video_and_reliable_audio_on_one_session() {
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let profile = muninn_rudp_media_profile();
-        let policy = MediaSendPolicy::from_request(137);
-        let options = muninn_media_rudp_hub_options(socket, &profile, &policy);
-        assert_eq!(options.runtime_id, "muninn-media");
-        assert_eq!(options.connection_id, MUNINN_MEDIA_RUDP_CONNECTION_ID);
-        assert_eq!(options.resend_delay_ms, MUNINN_RUDP_MEDIA_RESEND_DELAY_MS);
-        assert_eq!(
-            options.max_fragment_bytes,
-            Some(MUNINN_RUDP_MEDIA_MAX_FRAGMENT_BYTES as u32)
-        );
-        let hub = CultNetRudpServerHub::new(options).unwrap();
-        let channels = hub.profile.transports.first().unwrap().channels.clone();
-        let channel = |id: &str| {
-            channels
-                .iter()
-                .find(|channel| channel.channel_id == id)
-                .unwrap()
-                .clone()
-        };
-        assert_eq!(
-            channel("media").delivery,
-            cultnet_rs::CultNetTransportDelivery::Unreliable
-        );
-        assert_eq!(
-            channel("audio").delivery,
-            cultnet_rs::CultNetTransportDelivery::Reliable
-        );
-        assert_eq!(
-            channel("audio").reliable_expire_after_ms,
-            Some(policy.latency_budget_ms()),
-            "audio older than the receiver's deadline is not worth a retransmit"
-        );
-    }
-
-    #[test]
-    fn rudp_audio_encoder_outputs_pcm_for_packetizer() {
-        let options = Options::parse(
-            [
-                "activate",
-                "--media-transport",
-                "rudp",
-                "--audio-sample-rate",
-                "48000",
-                "--audio-channels",
-                "2",
-            ]
-            .into_iter()
-            .map(String::from),
-        )
-        .unwrap();
-
-        let args = rudp_audio_ffmpeg_args(&options);
-
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-f" && pair[1] == "f32le")
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-vn" && pair[1] == "-ar")
-        );
-        assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
-    }
-
-    fn options_with_latency_budget(budget_ms: &str) -> Options {
-        Options::parse(
-            [
-                "activate",
-                "--media-transport",
-                "rudp",
-                "--target-host",
-                "cultmesh://odin/media/muninn-raven-av",
-                "--framerate",
-                "30",
-                "--audio-sample-rate",
-                "48000",
-                "--rudp-latency-budget-ms",
-                budget_ms,
-            ]
-            .into_iter()
-            .map(String::from),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn the_requests_latency_budget_owns_queue_hub_expiry_and_record_deadlines() {
-        // Two budgets, both different from the default and from each other, so
-        // a clamp, an offset or a fallback to the default is visible at one of
-        // them.
-        for (budget_ms, video_ticks, audio_ticks) in [(137_u32, 12_330_i64, 6_576_i64), (613, 55_170, 29_424)]
-        {
-            let options = options_with_latency_budget(&budget_ms.to_string());
-            let policy = MediaSendPolicy::from_request(options.rudp_latency_budget_ms);
-            let produced_at = Instant::now();
-            let group = QueuedMediaGroup::new(MediaKind::Video, produced_at, &policy, Vec::new());
-
-            assert_eq!(
-                group.deadline - produced_at,
-                Duration::from_millis(u64::from(budget_ms))
-            );
-            assert_eq!(policy.video_deadline_delay_ticks(), video_ticks);
-            assert_eq!(
-                policy.audio_deadline_delay_ticks(options.audio_sample_rate),
-                audio_ticks
-            );
-            let hub_options = muninn_media_rudp_hub_options(
-                UdpSocket::bind("127.0.0.1:0").unwrap(),
-                &muninn_rudp_media_profile_for_options(&options),
-                &policy,
-            );
-            assert_eq!(
-                hub_options.media_reliable_expire_after_ms,
-                Some(u64::from(budget_ms))
-            );
-        }
-        assert_eq!(
-            rudp_endpoint_for_options(&options_with_latency_budget("137")),
-            "cultmesh://odin/media/muninn-raven-av#muninn.raven.av.rudp"
-        );
-    }
-
-    #[test]
-    fn a_request_naming_no_latency_budget_gets_250_ms_and_the_advertisement_says_so() {
-        assert_eq!(MUNINN_RUDP_MEDIA_DEFAULT_LATENCY_BUDGET_MS, 250);
-        let options = Options::parse([].into_iter()).unwrap();
-        assert_eq!(options.rudp_latency_budget_ms, 250);
-        let advertised = Options::parse(
-            ["serve", "--media-rudp-advertise", "127.0.0.1:5220"]
-                .into_iter()
-                .map(String::from),
-        )
-        .unwrap();
-        let advertisement = media_stream_advertisement(&advertised, false).unwrap();
-        assert_eq!(advertisement.default_latency_budget_ms, 250);
-
-        let mut request = media_stream_request();
-        request.latency_budget_ms = 0;
-        let command = command_from_media_stream_request(&options, &request).unwrap();
-        assert_eq!(command_rudp_latency_budget_ms(&command), 250);
-        request.latency_budget_ms = 40;
-        let command = command_from_media_stream_request(&options, &request).unwrap();
-        assert_eq!(command_rudp_latency_budget_ms(&command), 40);
-    }
-
-    #[test]
-    fn a_latency_budget_above_the_maximum_is_2000_ms_wherever_it_is_read() {
-        // The request: the command reads back the clamped budget, and
-        // it is the same stream as a request that asked for 2000.
-        let options = Options::parse(["serve"].into_iter().map(String::from)).unwrap();
-        let mut request = media_stream_request();
-        request.latency_budget_ms = 5_000;
-        let command = command_from_media_stream_request(&options, &request).unwrap();
-        assert_eq!(command_rudp_latency_budget_ms(&command), 2_000);
-        request.latency_budget_ms = 2_000;
-        let at_maximum = command_from_media_stream_request(&options, &request).unwrap();
-        assert!(capture_stream_commands_start_equivalent(&command, &at_maximum));
-
-        // The command line an activation is spawned with parses to the same
-        // clamped value, and so does a raw 5000 typed by an operator.
-        let store_path =
-            std::env::temp_dir().join(format!("muninn-clamp-{}.cc", timestamp_ns().unwrap()));
-        let options = Options::parse(
-            [
-                "serve",
-                "--store",
-                store_path.to_str().unwrap(),
-                "--media-rudp-advertise",
-                "127.0.0.1:5220",
-                "--rudp-latency-budget-ms",
-                "5000",
-            ]
-            .into_iter()
-            .map(String::from),
-        )
-        .unwrap();
-        assert_eq!(options.rudp_latency_budget_ms, 2_000);
-
-        // Advertised.
-        let advertisement = media_stream_advertisement(&options, false).unwrap();
-        assert_eq!(advertisement.default_latency_budget_ms, 2_000);
-
-        // Reported.
-        let mut node = open_node(&options, "muninn-clamp-test").unwrap();
-        publish_runtime_boundary_records(&mut node, &options, "idle", &[], &[]).unwrap();
-        let transport = node
-            .get_required::<MuninnTransportProfileCompatRecord>("transport-profile:muninn")
-            .unwrap();
-        assert_eq!(
-            transport.value["media_profile"]["latency_budget_ms"].as_u64(),
-            Some(2_000)
-        );
-    }
-
-    #[test]
-    fn idle_surface_advertises_affordances_without_active_streams() {
-        let options = Options::parse([].into_iter()).unwrap();
-        let sources = available_sources(&options);
-
-        assert!(sources.iter().any(|source| source.starts_with("screen:")));
-        assert!(
-            sources
-                .iter()
-                .any(|source| source.starts_with("audio-loopback:"))
         );
     }
 
@@ -11595,144 +7740,6 @@ mod tests {
         assert_eq!(options.mode, Mode::MoveLightStatus);
         assert_eq!(options.host_id, "nightwing");
         assert_eq!(options.command_id.as_deref(), Some("cmd-1"));
-    }
-
-    #[test]
-    fn capture_stream_status_accepts_stream_and_command_filters() {
-        let options = Options::parse(
-            [
-                "capture-stream-status",
-                "--host",
-                "raven",
-                "--stream",
-                "muninn.probe.video.rudp",
-                "--command",
-                "cmd-1",
-                "--activate-store",
-                "C:/Meta/Odin/state/muninn.activate.cc",
-            ]
-            .into_iter()
-            .map(String::from),
-        )
-        .unwrap();
-
-        assert_eq!(options.mode, Mode::CaptureStreamStatus);
-        assert_eq!(options.host_id, "raven");
-        assert_eq!(options.stream_id, "muninn.probe.video.rudp");
-        assert!(options.stream_filter_explicit);
-        assert_eq!(options.command_id.as_deref(), Some("cmd-1"));
-        assert_eq!(
-            options.activation_store_path,
-            Some(PathBuf::from("C:/Meta/Odin/state/muninn.activate.cc"))
-        );
-    }
-
-    #[test]
-    fn capture_stream_status_uses_default_activation_store_path() {
-        let options = Options::parse(
-            ["capture-stream-status", "--host", "raven"]
-                .into_iter()
-                .map(String::from),
-        )
-        .unwrap();
-
-        assert_eq!(
-            options.activation_store_path,
-            Some(PathBuf::from(MUNINN_DEFAULT_ACTIVATION_STORE_PATH))
-        );
-    }
-
-    #[test]
-    fn capture_stream_status_does_not_filter_on_default_stream_id() {
-        let options = Options::parse(
-            ["capture-stream-status", "--host", "raven"]
-                .into_iter()
-                .map(String::from),
-        )
-        .unwrap();
-
-        assert_eq!(options.mode, Mode::CaptureStreamStatus);
-        assert_eq!(options.host_id, "raven");
-        assert_eq!(options.stream_id, "muninn.raven.av.rudp");
-        assert!(!options.stream_filter_explicit);
-    }
-
-    #[test]
-    fn tick_capture_stream_commands_supersedes_older_nonterminal_receipts() {
-        let store_path = std::env::temp_dir().join(format!(
-            "muninn-capture-command-supersede-{}.cc",
-            timestamp_ns().unwrap()
-        ));
-        let options = Options::parse(
-            [
-                "serve",
-                "--host",
-                "raven",
-                "--store",
-                store_path.to_str().unwrap(),
-                "--activate-store",
-                store_path.to_str().unwrap(),
-            ]
-            .into_iter()
-            .map(String::from),
-        )
-        .unwrap();
-        let mut older = build_capture_stream_command(
-            &Options::parse(
-                [
-                    "request-stream",
-                    "--host",
-                    "raven",
-                    "--stream",
-                    "muninn.probe.video.rudp",
-                    "--target-host",
-                    "cultmesh://odin/media/muninn-raven-av",
-                ]
-                .into_iter()
-                .map(String::from),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        older.command_id = "older-command".to_string();
-        older.updated_at = "unix-1000".to_string();
-        older.state = "pending".to_string();
-
-        let mut newer = older.clone();
-        newer.command_id = "newer-command".to_string();
-        newer.updated_at = "unix-2000".to_string();
-        newer.state = "completed".to_string();
-        newer.detail = "already handled elsewhere".to_string();
-
-        let mut node = open_node(&options, "muninn-capture-command-supersede-test").unwrap();
-        node.put(&older.command_id, &older).unwrap();
-        node.put(&newer.command_id, &newer).unwrap();
-        drop(node);
-
-        let active = &mut Vec::new();
-        let active_stream_ids = tick_capture_stream_commands(&options, active).unwrap();
-
-        assert!(active_stream_ids.is_empty());
-
-        let node = open_node(&options, "muninn-capture-command-supersede-status").unwrap();
-        let superseded = node
-            .get_required::<MuninnCaptureStreamCommandRecord>("older-command")
-            .unwrap();
-        let latest = node
-            .get_required::<MuninnCaptureStreamCommandRecord>("newer-command")
-            .unwrap();
-        assert_eq!(superseded.state, "completed");
-        assert_eq!(
-            superseded.detail,
-            "Superseded by newer command newer-command."
-        );
-        assert_eq!(latest.state, "completed");
-        assert_eq!(latest.detail, "already handled elsewhere");
-        assert_eq!(
-            superseded.updated_at, "unix-1000",
-            "superseding keeps the dead command's own stamp; re-stamping it would let it outrank its successor"
-        );
-        let _ = fs::remove_file(store_path);
     }
 
     #[test]
@@ -12218,329 +8225,6 @@ Device 00:07:04:A8:00:D0 (public)
     }
 
     #[test]
-    fn runtime_boundary_names_each_host_daemon_and_its_transport() {
-        for (host, daemon_id) in [
-            ("raven", "muninn"),
-            ("starfire", "starfire-muninn"),
-            ("nightwing", "nightwing-muninn"),
-        ] {
-            let store_path = std::env::temp_dir().join(format!(
-                "muninn-boundary-{host}-{}.cc",
-                timestamp_ns().unwrap()
-            ));
-            let options = Options::parse(
-                ["serve", "--host", host, "--store", store_path.to_str().unwrap()]
-                    .into_iter()
-                    .map(String::from),
-            )
-            .unwrap();
-            let mut node = open_node(&options, "muninn-boundary-host-test").unwrap();
-
-            publish_runtime_boundary_records(&mut node, &options, "idle", &[], &[]).unwrap();
-
-            let boundary = node
-                .get_required::<MuninnCommandBoundaryCompatRecord>(&format!(
-                    "command-boundary:{daemon_id}"
-                ))
-                .unwrap();
-            let transport = node
-                .get_required::<MuninnTransportProfileCompatRecord>(&format!(
-                    "transport-profile:{daemon_id}"
-                ))
-                .unwrap();
-            for record in [&boundary.value, &transport.value] {
-                assert_eq!(
-                    record.get("daemon_id").and_then(|value| value.as_str()),
-                    Some(daemon_id),
-                    "{host}"
-                );
-            }
-            assert_eq!(
-                transport.value.get("current_transport").and_then(|value| value.as_str()),
-                Some("daemon-owned-cultcache-telemetry-store"),
-                "{host}"
-            );
-            assert_eq!(
-                transport.value.get("state").and_then(|value| value.as_str()),
-                Some("cultcache-provider-store-only"),
-                "{host}"
-            );
-            let _ = fs::remove_file(store_path);
-        }
-    }
-
-    #[test]
-    fn runtime_boundary_records_use_explicit_activation_store_path() {
-        let store_path =
-            std::env::temp_dir().join(format!("muninn-boundary-{}.cc", timestamp_ns().unwrap()));
-        let options = Options::parse(
-            [
-                "serve",
-                "--host",
-                "raven",
-                "--store",
-                store_path.to_str().unwrap(),
-                "--activate-store",
-                "C:/Meta/Odin/state/muninn.activate.cc",
-                "--target-host",
-                "cultmesh://odin/media/muninn-raven-av",
-            ]
-            .into_iter()
-            .map(String::from),
-        )
-        .unwrap();
-        let mut node = open_node(&options, "muninn-boundary-test").unwrap();
-
-        publish_runtime_boundary_records(&mut node, &options, "idle", &[], &[]).unwrap();
-
-        let boundary = node
-            .get_required::<MuninnCommandBoundaryCompatRecord>("command-boundary:muninn")
-            .unwrap();
-        let transport = node
-            .get_required::<MuninnTransportProfileCompatRecord>("transport-profile:muninn")
-            .unwrap();
-        let provider = node
-            .get_required::<EveProviderAdvertisementRecord>("muninn.telemetry.raven")
-            .unwrap();
-
-        let invocation = boundary
-            .value
-            .get("commands")
-            .and_then(|commands| commands.as_array())
-            .and_then(|commands| commands.first())
-            .and_then(|command| command.get("invocation"))
-            .and_then(|value| value.as_str())
-            .unwrap();
-        assert!(invocation.contains("C:/Meta/Odin/state/muninn.activate.cc"));
-        assert!(invocation.contains(store_path.to_str().unwrap()));
-        assert!(invocation.contains("request-stream"));
-        assert!(invocation.contains("--target-host cultmesh://odin/media/muninn-raven-av"));
-
-        assert_eq!(
-            boundary.value.get("daemon_id").and_then(|value| value.as_str()),
-            Some("muninn")
-        );
-        assert!(boundary.value.get("health_publication").is_none());
-        assert!(transport.value.get("health_contract").is_some_and(|value| value.is_null()));
-
-        let command_lowerings = transport
-            .value
-            .get("command_lowerings")
-            .and_then(|value| value.as_array())
-            .unwrap();
-        assert!(command_lowerings.iter().any(|value| {
-            value
-                .as_str()
-                .is_some_and(|entry| entry.contains("C:/Meta/Odin/state/muninn.activate.cc"))
-        }));
-
-        let media_profile = transport
-            .value
-            .get("media_profile")
-            .and_then(|value| value.as_object())
-            .unwrap();
-        assert_eq!(
-            media_profile
-                .get("profile_id")
-                .and_then(|value| value.as_str()),
-            Some(MUNINN_RUDP_MEDIA_PROFILE_ID)
-        );
-        assert_eq!(
-            media_profile
-                .get("strategy")
-                .and_then(|value| value.as_str()),
-            Some("hardware-codec-owned-prediction-over-fixed-budget-rudp")
-        );
-        assert_eq!(
-            media_profile
-                .get("visual_prediction_owner")
-                .and_then(|value| value.as_str()),
-            Some("NVENC H.264 inter-frame prediction")
-        );
-        assert_eq!(
-            media_profile
-                .get("transport_owner")
-                .and_then(|value| value.as_str()),
-            Some("CultNet RUDP media channel")
-        );
-        assert_eq!(
-            media_profile
-                .get("video_rate_control")
-                .and_then(|value| value.as_str()),
-            Some("cbr")
-        );
-        assert_eq!(
-            media_profile
-                .get("video_rc_lookahead")
-                .and_then(|value| value.as_u64()),
-            Some(0)
-        );
-        assert_eq!(
-            media_profile
-                .get("video_bitrate")
-                .and_then(|value| value.as_str()),
-            Some("12000k")
-        );
-        assert_eq!(
-            media_profile
-                .get("video_bufsize")
-                .and_then(|value| value.as_str()),
-            Some("400k")
-        );
-        assert_eq!(
-            media_profile
-                .get("video_low_delay_key_frame_scale")
-                .and_then(|value| value.as_u64()),
-            Some(MUNINN_RUDP_MEDIA_LOW_DELAY_KEY_FRAME_SCALE as u64)
-        );
-        assert_eq!(
-            media_profile
-                .get("media_packet_bytes")
-                .and_then(|value| value.as_u64()),
-            Some(MUNINN_RUDP_MEDIA_PACKET_BYTES as u64)
-        );
-        assert_eq!(
-            media_profile
-                .get("max_fragment_bytes")
-                .and_then(|value| value.as_u64()),
-            Some(MUNINN_RUDP_MEDIA_MAX_FRAGMENT_BYTES as u64)
-        );
-        assert_eq!(
-            media_profile
-                .get("receiver_gap_wait_ms")
-                .and_then(|value| value.as_u64()),
-            Some(MUNINN_RUDP_MEDIA_RECEIVER_GAP_WAIT_MS)
-        );
-        assert_eq!(
-            media_profile
-                .get("latency_budget_ms")
-                .and_then(|value| value.as_u64()),
-            Some(MUNINN_RUDP_MEDIA_DEFAULT_LATENCY_BUDGET_MS)
-        );
-        for retired in [
-            "sender_queue_deadline_ms",
-            "sender_reliable_expire_after_ms",
-            "receiver_assembly_deadline_ms",
-        ] {
-            assert!(
-                media_profile.get(retired).is_none(),
-                "{retired} was a second name for the request budget"
-            );
-        }
-        assert_eq!(
-            media_profile
-                .get("sender_resend_delay_ms")
-                .and_then(|value| value.as_u64()),
-            Some(MUNINN_RUDP_MEDIA_RESEND_DELAY_MS)
-        );
-        assert_eq!(
-            media_profile
-                .get("late_media_policy")
-                .and_then(|value| value.as_str()),
-            Some("drop expired queued media; do not repair frames outside the latency budget")
-        );
-
-        let routes = provider
-            .value
-            .get("routes")
-            .and_then(|value| value.as_array())
-            .unwrap();
-        assert!(!routes.iter().any(|route| {
-            route
-                .get("address")
-                .and_then(|value| value.as_str())
-                .is_some_and(|entry| entry.contains("C:/Meta/Odin/state/muninn.activate.cc"))
-        }));
-        let _ = fs::remove_file(store_path);
-    }
-
-    #[test]
-    fn runtime_boundary_advertises_hid_and_move_evidence_streams() {
-        let store_path = std::env::temp_dir().join(format!(
-            "muninn-boundary-hid-sources-{}.cc",
-            timestamp_ns().unwrap()
-        ));
-        let options = Options::parse(
-            [
-                "serve",
-                "--host",
-                "starfire",
-                "--store",
-                store_path.to_str().unwrap(),
-                "--move-evidence-stream",
-                "muninn:nightwing:move-evidence",
-                "--hid-controller-rudp-bind",
-                "0.0.0.0:17888",
-                "--hid-controller-rudp-advertise",
-                "198.51.100.66:17888",
-                "--command-rudp-advertise",
-                "198.51.100.66:17889",
-            ]
-            .into_iter()
-            .map(String::from),
-        )
-        .unwrap();
-        let mut node = open_node(&options, "muninn-boundary-hid-sources-test").unwrap();
-        let live_sources = vec![MoveStateSource {
-            move_id: "nav-windows-psnav-0".to_string(),
-            hidraw_path: "windows-psmove://nav".to_string(),
-        }];
-
-        publish_runtime_boundary_records(&mut node, &options, "idle", &[], &live_sources).unwrap();
-
-        let provider = node
-            .get_required::<EveProviderAdvertisementRecord>("muninn.telemetry.starfire")
-            .unwrap();
-        let streams = provider
-            .value
-            .get("inputStreams")
-            .and_then(|value| value.as_array())
-            .unwrap();
-        let hid_stream = streams.first().unwrap();
-        assert_eq!(streams.len(), 2);
-        assert_eq!(
-            hid_stream.get("streamId").and_then(|value| value.as_str()),
-            Some("muninn:starfire:hid-controller-state")
-        );
-        assert_eq!(
-            hid_stream.get("address").and_then(|value| value.as_str()),
-            Some("198.51.100.66:17888")
-        );
-        let devices = hid_stream
-            .get("devices")
-            .and_then(|value| value.as_array())
-            .unwrap();
-        assert_eq!(
-            devices
-                .first()
-                .and_then(|device| device.get("deviceId"))
-                .and_then(|value| value.as_str()),
-            Some("nav-windows-psnav-0")
-        );
-        assert_eq!(
-            devices
-                .first()
-                .and_then(|device| device.get("deviceKind"))
-                .and_then(|value| value.as_str()),
-            Some("ps3-navigation")
-        );
-        let evidence_stream = &streams[1];
-        assert_eq!(
-            evidence_stream
-                .get("streamId")
-                .and_then(|value| value.as_str()),
-            Some("muninn:nightwing:move-evidence")
-        );
-        assert_eq!(
-            evidence_stream
-                .get("channel")
-                .and_then(|value| value.as_str()),
-            Some("move-evidence")
-        );
-        let _ = fs::remove_file(store_path);
-    }
-
-    #[test]
     fn ps3_navigation_hid_report_uses_live_stick_bytes() {
         let source = MoveStateSource {
             move_id: "nav-windows-psnav-0".to_string(),
@@ -12574,55 +8258,6 @@ Device 00:07:04:A8:00:D0 (public)
         assert!(axes[0] > 0.95);
         assert!(axes[1] < -0.95);
         assert_eq!(axes[2], 1.0);
-    }
-
-    #[test]
-    fn runtime_boundary_reports_explicit_rudp_video_bitrate() {
-        let store_path = std::env::temp_dir().join(format!(
-            "muninn-boundary-bitrate-{}.cc",
-            timestamp_ns().unwrap()
-        ));
-        let options = Options::parse(
-            [
-                "serve",
-                "--store",
-                store_path.to_str().unwrap(),
-                "--host",
-                "raven",
-                "--media-transport",
-                "rudp",
-                "--rudp-video-bitrate-kbps",
-                "8000",
-            ]
-            .into_iter()
-            .map(String::from),
-        )
-        .unwrap();
-        let mut node = open_node(&options, "muninn-boundary-bitrate-test").unwrap();
-
-        publish_runtime_boundary_records(&mut node, &options, "idle", &[], &[]).unwrap();
-
-        let transport = node
-            .get_required::<MuninnTransportProfileCompatRecord>("transport-profile:muninn")
-            .unwrap();
-        let media_profile = transport
-            .value
-            .get("media_profile")
-            .and_then(|value| value.as_object())
-            .unwrap();
-        assert_eq!(
-            media_profile
-                .get("video_bitrate")
-                .and_then(|value| value.as_str()),
-            Some("8000k")
-        );
-        assert_eq!(
-            media_profile
-                .get("video_bufsize")
-                .and_then(|value| value.as_str()),
-            Some("267k")
-        );
-        let _ = fs::remove_file(store_path);
     }
 
     #[test]
@@ -13511,5 +9146,59 @@ Device 00:07:04:A8:00:D0 (public)
         assert!(record.buttons.contains(&"trigger".to_string()));
         assert!((record.trigger_value - (128.0 / 255.0)).abs() < f32::EPSILON);
         assert!((record.battery01 - 0.8).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn provider_advertisement_resolves_hid_rudp_endpoint_through_odin_discovery() {
+        let store_path = std::env::temp_dir().join(format!(
+            "muninn-provider-hid-discovery-{}.cc",
+            timestamp_ns().unwrap()
+        ));
+        let options = Options::parse(
+            [
+                "serve",
+                "--store",
+                store_path.to_str().unwrap(),
+                "--host",
+                "nightwing",
+                "--hid-controller-rudp-bind",
+                "0.0.0.0:17888",
+                "--hid-controller-rudp-advertise",
+                "10.77.0.3:17888",
+                "--move-state",
+                "xbox-nightwing=xinput://0",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        let mut node = open_node(&options, "muninn-provider-test").unwrap();
+
+        publish_surface(
+            &mut node,
+            &options,
+            "idle",
+            &[],
+            &options.move_state_sources,
+        )
+        .unwrap();
+
+        let matches = odin_core::discover_provider_endpoints(
+            &node,
+            odin_core::OdinEndpointQuery {
+                schema: Some("muninn.hid_controller_state.v1"),
+                transport_contains: Some("rudp"),
+                host_hint: Some("nightwing"),
+                device_filter: Some("xbox-nightwing"),
+            },
+        );
+        assert!(!matches.is_empty());
+        assert!(matches
+            .iter()
+            .all(|endpoint_match| endpoint_match.address == "10.77.0.3:17888"));
+        assert!(matches.iter().any(|endpoint_match| {
+            endpoint_match.stream_id.as_deref() == Some("muninn:nightwing:hid-controller-state")
+        }));
+        let _ = fs::remove_file(store_path);
     }
 }

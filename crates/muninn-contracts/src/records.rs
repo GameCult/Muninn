@@ -2,9 +2,6 @@ use cultcache_rs::DatabaseEntry;
 use serde_json::Value;
 
 pub const MUNINN_TELEMETRY_SURFACE_SCHEMA: &str = "muninn.telemetry_surface.v1";
-pub const MUNINN_CAPTURE_STREAM_SCHEMA: &str = "muninn.capture_stream.v1";
-pub const MUNINN_CAPTURE_STREAM_COMMAND_SCHEMA: &str = "muninn.capture_stream_command.v1";
-pub const MUNINN_OBS_STREAM_CATALOG_SCHEMA: &str = "muninn.obs_stream_catalog.v1";
 pub const MUNINN_MOVE_MARKER_CANDIDATE_SCHEMA: &str = "muninn.move_marker_candidate.v1";
 pub const MUNINN_MOVE_CONTROLLER_STATE_SCHEMA: &str = "muninn.move_controller_state.v1";
 pub const MUNINN_HID_CONTROLLER_STATE_SCHEMA: &str = "muninn.hid_controller_state.v1";
@@ -15,83 +12,7 @@ pub const MUNINN_MOVE_TRACKER_HEALTH_SCHEMA: &str = "muninn.move_tracker_health.
 pub const MUNINN_MOVE_EVIDENCE_TRANSPORT_HEALTH_SCHEMA: &str =
     "muninn.move_evidence_transport_health.v1";
 pub const MUNINN_QUEST_ACCESS_SCHEMA: &str = "muninn.quest_access.v1";
-pub const MUNINN_COMMAND_BOUNDARY_SCHEMA: &str = "muninn.command_boundary.v1";
-pub const MUNINN_TRANSPORT_PROFILE_SCHEMA: &str = "muninn.transport_profile.v1";
-
-#[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
-#[cultcache(type = "muninn.capture_stream", schema = "muninn.capture_stream.v1")]
-pub struct MuninnCaptureStreamRecord {
-    #[cultcache(key = 0)]
-    pub stream_id: String,
-    #[cultcache(key = 1)]
-    pub host_id: String,
-    #[cultcache(key = 2)]
-    pub state: String,
-    #[cultcache(key = 3)]
-    pub video_source: String,
-    #[cultcache(key = 4)]
-    pub audio_source: String,
-    #[cultcache(key = 5)]
-    pub transport: String,
-    #[cultcache(key = 6)]
-    pub targets: Vec<String>,
-    #[cultcache(key = 7)]
-    pub command_witness: String,
-    #[cultcache(key = 8)]
-    pub supervisor_pid: Option<u32>,
-    #[cultcache(key = 9)]
-    pub mux_pid: Option<u32>,
-    #[cultcache(key = 10)]
-    pub restart_count: u32,
-    #[cultcache(key = 11)]
-    pub detail: String,
-    #[cultcache(key = 12)]
-    pub updated_at: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
-#[cultcache(
-    type = "muninn.capture_stream_command",
-    schema = "muninn.capture_stream_command.v1"
-)]
-pub struct MuninnCaptureStreamCommandRecord {
-    #[cultcache(key = 0)]
-    pub command_id: String,
-    #[cultcache(key = 1)]
-    pub host_id: String,
-    #[cultcache(key = 2)]
-    pub stream_id: String,
-    #[cultcache(key = 3)]
-    pub state: String,
-    #[cultcache(key = 4)]
-    pub action: String,
-    #[cultcache(key = 5)]
-    pub target_host: String,
-    #[cultcache(key = 6)]
-    pub port: u16,
-    #[cultcache(key = 7)]
-    pub obs_target_host: Option<String>,
-    #[cultcache(key = 8)]
-    pub obs_port: u16,
-    #[cultcache(key = 9)]
-    pub media_transport: String,
-    #[cultcache(key = 10)]
-    pub media_packet_bytes: u32,
-    #[cultcache(key = 11)]
-    pub requested_by: String,
-    #[cultcache(key = 12)]
-    pub detail: String,
-    #[cultcache(key = 13)]
-    pub updated_at: String,
-    #[cultcache(key = 14, default)]
-    pub rudp_video_bitrate_kbps: u32,
-    #[cultcache(key = 15, default)]
-    pub rudp_latency_budget_ms: u32,
-    #[cultcache(key = 16, default)]
-    pub video_source_id: String,
-    #[cultcache(key = 17, default)]
-    pub audio_source_id: String,
-}
+pub const SLEIPNIR_INPUT_MAPPING_SCHEMA: &str = "sleipnir.input_mapping.v1";
 
 #[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
 #[cultcache(
@@ -140,48 +61,6 @@ pub struct MuninnTelemetrySurfaceRecord {
     #[cultcache(key = 19, default)]
     pub audio_source_ids: Vec<String>,
     #[cultcache(key = 20, default)]
-    pub audio_source_labels: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
-#[cultcache(
-    type = "muninn.obs_stream_catalog",
-    schema = "muninn.obs_stream_catalog.v1"
-)]
-pub struct MuninnObsStreamCatalogRecord {
-    #[cultcache(key = 0)]
-    pub catalog_id: String,
-    #[cultcache(key = 1)]
-    pub host_id: String,
-    #[cultcache(key = 2)]
-    pub stream_ids: Vec<String>,
-    #[cultcache(key = 3)]
-    pub labels: Vec<String>,
-    #[cultcache(key = 4)]
-    pub urls: Vec<String>,
-    #[cultcache(key = 5)]
-    pub states: Vec<String>,
-    #[cultcache(key = 6)]
-    pub updated_at: String,
-    #[cultcache(key = 7, default)]
-    pub command_rudp_target: String,
-    #[cultcache(key = 8, default)]
-    pub media_target_host: String,
-    #[cultcache(key = 9, default)]
-    pub media_port: u16,
-    #[cultcache(key = 10, default)]
-    pub media_packet_bytes: u32,
-    #[cultcache(key = 11, default)]
-    pub rudp_video_bitrate_kbps: u32,
-    #[cultcache(key = 12, default)]
-    pub rudp_latency_budget_ms: u32,
-    #[cultcache(key = 13, default)]
-    pub video_source_ids: Vec<String>,
-    #[cultcache(key = 14, default)]
-    pub video_source_labels: Vec<String>,
-    #[cultcache(key = 15, default)]
-    pub audio_source_ids: Vec<String>,
-    #[cultcache(key = 16, default)]
     pub audio_source_labels: Vec<String>,
 }
 
@@ -488,21 +367,26 @@ pub struct MuninnQuestAccessRecord {
 }
 
 #[derive(Clone, Debug, PartialEq, DatabaseEntry)]
-#[cultcache(
-    type = "muninn.command_boundary",
-    schema = "muninn.command_boundary.v1"
-)]
-pub struct MuninnCommandBoundaryCompatRecord {
+#[cultcache(type = "sleipnir.input_mapping", schema = "sleipnir.input_mapping.v1")]
+pub struct SleipnirInputMappingRecord {
     #[cultcache(key = 0)]
-    pub value: Value,
-}
-
-#[derive(Clone, Debug, PartialEq, DatabaseEntry)]
-#[cultcache(
-    type = "muninn.transport_profile",
-    schema = "muninn.transport_profile.v1"
-)]
-pub struct MuninnTransportProfileCompatRecord {
-    #[cultcache(key = 0)]
-    pub value: Value,
+    pub provider_id: String,
+    #[cultcache(key = 1)]
+    pub enabled: bool,
+    #[cultcache(key = 2)]
+    pub device_filter: String,
+    #[cultcache(key = 3)]
+    pub stream_id: String,
+    #[cultcache(key = 4)]
+    pub presentation: String,
+    #[cultcache(key = 5)]
+    pub axis_map: Value,
+    #[cultcache(key = 6)]
+    pub button_map: Value,
+    #[cultcache(key = 7)]
+    pub pending_learn: Value,
+    #[cultcache(key = 8)]
+    pub updated_at: String,
+    #[cultcache(key = 9)]
+    pub source: String,
 }

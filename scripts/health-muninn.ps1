@@ -2,7 +2,6 @@ param(
   [string] $RavenHost = "raven-local",
   [string] $MuninnExe = "C:\Meta\Odin\Muninn\muninn.exe",
   [string] $StorePath = "C:\Meta\Odin\state\muninn.telemetry.cc",
-  [string] $ActivateStorePath = "C:\Meta\Odin\state\muninn.activate.cc",
   [string] $LogRoot = "C:\Meta\Odin\logs\muninn",
   [int] $MaxStoreAgeSeconds = 180,
   [int] $ConnectTimeoutSeconds = 10,
@@ -171,8 +170,7 @@ if (`$null -eq `$process) {
   throw "Muninn serve process is not running"
 }
 foreach (`$pattern in @(
-  "--host raven",
-  "--activate-store $ActivateStorePath"
+  "--host raven"
 )) {
   if (`$process.CommandLine -notlike "*`$pattern*") {
     throw "Muninn serve process is missing expected command-line segment `${pattern}: `$(`$process.CommandLine)"
